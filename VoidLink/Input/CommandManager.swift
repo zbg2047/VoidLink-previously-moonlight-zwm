@@ -171,6 +171,7 @@ import UIKit
         "SOFTKEYBOARD",
         "ABSTCHDRAG",
         "FOLDER",
+        "TYPE2FOLDER",
         "LABELEDFOLDER",
         "PRESSURECURVE",
         "PENCILHOVER",
@@ -179,7 +180,14 @@ import UIKit
         "NOSINGLETOUCH",
         "DISABLETILT",
         "DISABLETOUCH",
+        "HOSTFILECOPY",
+        "SENDFILES",
         "GAMEPADOVERLAY",
+        "PUSHTOTALK"
+    ]
+    
+    @objc public static let freeModeFunctionalButtons: [String] = [
+        "PUSHTOTALK"
     ]
     
     @objc public static let functionalTouchPadCmds: [String] = [
@@ -201,12 +209,16 @@ import UIKit
         "BRUSH": 0xFF,
         "ERASER": 0xFF,
         "FOLDER": 0xFF,
+        "TYPE2FOLDER": 0xFF,
         "LABELEDFOLDER": 0xFF,
     ]
     
     @objc public static let keyboardButtonMappings: [String: Int16] = [
-        // Windows Key Codes
+        
         "NULL": 0xFF,
+        
+        
+        // Windows Key Codes
         "CTRL": 0x11,        // VK_CONTROL
         "RCTRL": 0xA3,        // VK_RCONTROL
         "SHIFT": 0x10,       // VK_SHIFT

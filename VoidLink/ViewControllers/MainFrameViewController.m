@@ -11,30 +11,30 @@
 @import ImageIO;
 
 #import "MainFrameViewController.h"
+#import "SceneDelegate.h"
 #import "CryptoManager.h"
 #import "HttpManager.h"
 #import "Connection.h"
 #import "StreamManager.h"
 #import "Utils.h"
-#import "DataManager.h"
-#import "TemporarySettings.h"
+#import "AppDelegate.h"
+#import "TemporaryHost.h"
+#import "TemporaryApp.h"
 #import "WakeOnLanManager.h"
 #import "AppListResponse.h"
 #import "ServerInfoResponse.h"
 #import "StreamFrameViewController.h"
 #import "LoadingFrameViewController.h"
-#import "TemporaryApp.h"
 #import "IdManager.h"
 #import "ConnectionHelper.h"
 #import "LocalizationHelper.h"
 #import "Plot.h"
+#if !TARGET_OS_TV
 #import "CustomEdgeSlideGestureRecognizer.h"
-#import "DataManager.h"
+#endif
 #import "VoidLink-Swift.h"
 
-#if !TARGET_OS_TV
-#import "SettingsViewController.h"
-#else
+#if TARGET_OS_TV
 #import <sys/utsname.h>
 #endif
 
@@ -44,17 +44,53 @@
 
 
 @interface MainFrameViewController() <AppCallback, HostCardActionDelegate, AppViewUpdateLoopDelegate, ControllerNavigatorRadialMenuDelegate, ControllerUtilDelegate>
+#if TARGET_OS_TV
+@property (weak, nonatomic) ProfileSelectorViewController* gameProfileSelectorVC;
+#else
 @property (weak, nonatomic) LayoutOnScreenControlsViewController* gameProfileSelectorVC;
+#endif
 @property (nonatomic, strong, readwrite) NSArray<TemporaryApp *> *sortedAppList;
 @property (nonatomic, assign) bool settingsViewExpanded;
+@property (nonatomic, strong, readwrite) DeeplinkCoordinator *deeplinkCoordinator;
 @end
+
+#if TARGET_OS_TV
+@interface MainFrameViewController (TVProfileSelector)
+- (void)openGameProfileSeletorWithAnimated:(bool)animated;
+@end
+#endif
+
+static const int USBStreamMaxBitrateKbps = 240000;
+
+static NSArray<UIBarButtonItem *> *VLBarButtonItems(UIBarButtonItem *first, UIBarButtonItem *second) {
+    NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray arrayWithCapacity:2];
+    if (first) [items addObject:first];
+    if (second) [items addObject:second];
+    return items;
+}
 
 @implementation MainFrameViewController {
     UILabel* waterMark;
     UIBarButtonItem* _addHostButton;
     UIBarButtonItem* _helpButton;
+#if !TARGET_OS_TV
+    UIBarButtonItem *_usbHostsButton;
+#endif
     UIBarButtonItem* _upButton;
+    UIBarButtonItem* _hostSettingsButton;
+    NSArray<NSLayoutConstraint *> *_appCollectionSafeAreaConstraints;
+    UIViewAutoresizing _appCollectionOriginalAutoresizingMask;
+    BOOL _appCollectionOriginalTranslatesAutoresizingMask;
+#if DEBUG
+    NSMutableDictionary<NSString *, NSString *> *_appCollectionLayoutDiagnosticStates;
+#endif
+    BOOL _profilesButtonUsesCompactSymbol;
 
+#if !TARGET_OS_TV
+    NSUUID *_etStreamPreparation;
+    NSUUID *_etPairPreparation;
+#endif
+    VLHostDiscoveryTitleAnimator *_discoveryTitleAnimator;
     UILabel* hostViewTitleLabel;
     //CGFloat recordedScreenWidth;
     NSOperationQueue* _opQueue;
@@ -69,6 +105,7 @@
     LoadingFrameViewController* _loadingFrame;
     FrontViewPosition currentPosition;
     NSCache* _boxArtCache;
+    NSOperationQueue* _boxArtQueue;
     bool _background;
     bool _enteredAppView;
     UIView* menuSeparator;
@@ -81,15 +118,74 @@
     NSTimer *_foregroundHostUpdateTimer;
     
     id _controllerConnectObserver;
+    BOOL _openingDeeplinkHost;
     id _controllerDisconnectObserver;
     UIView* _debugGamepadOverlay;
 
-
-#if TARGET_OS_TV
-    UITapGestureRecognizer* _menuRecognizer;
-#endif
 }
 static NSMutableSet* hostList;
+
+- (DeeplinkCoordinator *)deeplinkCoordinator {
+    if (!_deeplinkCoordinator) {
+        _deeplinkCoordinator = [[DeeplinkCoordinator alloc] initWithMainFrame:self];
+    }
+    return _deeplinkCoordinator;
+}
+
+- (void)queryDeeplinkHost:(TemporaryHost *)host completion:(void (^)(BOOL, BOOL, NSString *))completion {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        HttpManager *manager = [[HttpManager alloc] initWithHost:host];
+        ServerInfoResponse *info = [[ServerInfoResponse alloc] init];
+        // Do not fall back to unauthenticated HTTP for an app-switch decision.
+        // An unknown running app must never be interpreted as an idle host.
+        if (host.serverCert != nil) {
+            [manager executeRequestSynchronously:[HttpRequest requestForResponse:info
+                withUrlRequest:[manager newServerInfoRequest:false]]
+                deadline:dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)];
+        }
+        NSString *state = [[info getStringTag:TAG_STATE] trim];
+        NSString *uuid = [[info getStringTag:TAG_UNIQUE_ID] trim];
+        NSString *runningAppID = [[info getStringTag:TAG_CURRENT_GAME] trim] ?: @"";
+        BOOL busy = [state hasSuffix:@"_SERVER_BUSY"];
+        BOOL free = [state hasSuffix:@"_SERVER_FREE"];
+        BOOL valid = [info isStatusOk] && uuid.length > 0 &&
+            [uuid caseInsensitiveCompare:host.uuid] == NSOrderedSame &&
+            [[[info getStringTag:@"PairStatus"] trim] isEqualToString:@"1"] && (busy || free);
+        Log(LOG_I, @"DeepLink live host status: valid=%d busy=%d currentGame=%@ state=%@", valid, busy, runningAppID, state);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(valid, busy, runningAppID);
+        });
+    });
+}
+
+- (BOOL)wakeDeeplinkHost:(TemporaryHost *)host {
+    if (host.mac.length == 0 || [host.mac isEqualToString:@"00:00:00:00:00:00"]) return NO;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [WakeOnLanManager wakeHost:host];
+    });
+    return YES;
+}
+
+- (void)prepareDeeplinkHostView {
+    [self closeSettingViewAnimated:NO];
+    [self switchToHostView];
+    [_discMan startDiscovery];
+    [self.hostCollectionVC reportOnlineHostsForDeeplink];
+}
+
+- (void)openDeeplinkHost:(TemporaryHost *)host showHiddenApps:(BOOL)showHiddenApps {
+    if ([self isStreaming]) return;
+    _selectedHost = host;
+    _showHiddenApps = showHiddenApps;
+    if (host.pairState == PairStatePaired) {
+        _openingDeeplinkHost = YES;
+        [self switchToAppView];
+        _openingDeeplinkHost = NO;
+    } else {
+        [self pairButtonTappedForHost:host];
+    }
+}
+
 
 - (void)startPairing:(NSString *)PIN {
     // Needs to be synchronous to ensure the alert is shown before any potential
@@ -139,19 +235,52 @@ static NSMutableSet* hostList;
 
 - (void)pairSuccessful:(NSData*)serverCert {
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Store the cert from pairing with the host
-        self->_selectedHost.serverCert = serverCert;
-        
-        [self->_pairAlert dismissViewControllerAnimated:YES completion:nil];
+        TemporaryHost *pairedHost = self->_selectedHost;
+        if (!pairedHost) return;
+        pairedHost.serverCert = serverCert;
+        pairedHost.pairState = PairStatePaired;
+        [[[DataManager alloc] init] updateHost:pairedHost];
+        if (pairedHost.usesUSBStreamTunnel) {
+            NSArray<TemporaryHost *> *savedHosts;
+            @synchronized (hostList) {
+                savedHosts = [hostList allObjects];
+            }
+            for (TemporaryHost *host in savedHosts) {
+                if (host.usesUSBStreamTunnel || !host.uuid.length ||
+                    [host.uuid caseInsensitiveCompare:pairedHost.uuid] != NSOrderedSame) continue;
+                host.serverCert = serverCert;
+                host.pairState = PairStatePaired;
+                [self.hostCollectionVC refreshHostCardForHost:host];
+            }
+        }
+        UIAlertController *pairAlert = self->_pairAlert;
         self->_pairAlert = nil;
-        
-        [self->_discMan startDiscovery];
-        [self alreadyPaired];
+        void (^continueToApps)(void) = ^{
+            [self->_discMan startDiscovery];
+            if ([self->_deeplinkCoordinator isWaitingForAppsForHost:self->_selectedHost]) {
+                self->_openingDeeplinkHost = YES;
+                [self switchToAppView];
+                self->_openingDeeplinkHost = NO;
+            } else if (self->_selectedHost.usesUSBStreamTunnel) {
+                [self switchToAppView];
+            } else {
+                [self alreadyPaired];
+            }
+        };
+        if (pairAlert) [pairAlert dismissViewControllerAnimated:YES completion:continueToApps];
+        else continueToApps();
     });
 }
 
+
 - (void)updateTitle {
 
+#if TARGET_OS_TV
+    self.navigationController.navigationBar.titleTextAttributes = @{
+        NSFontAttributeName: [UIFont systemFontOfSize:PublicUtils.isTVOS?42:20 weight: PublicUtils.isTVOS?UIFontWeightSemibold:UIFontWeightMedium],
+        NSForegroundColorAttributeName: ThemeManager.textColor
+    };
+#else
     if (@available(iOS 13.0, *)) {
         UINavigationBarAppearance* appearance = navBarAppearanceStandard;
         NSDictionary* titleTextAttributes = @{
@@ -161,15 +290,19 @@ static NSMutableSet* hostList;
         appearance.titleTextAttributes = titleTextAttributes;
         navBarAppearanceStandard = appearance;
     }
+#endif
 
+    NSString *title;
+    BOOL animate = NO;
     if (_selectedHost != nil) {
-        self.title = _selectedHost.name;
+        title = _selectedHost.name;
     }
     else if ([hostList count] == 0) {
 
-        self.title = [LocalizationHelper localizedStringForKey: @"Searching for PCs on your network..."] ;
+        title = [LocalizationHelper localizedStringForKey: @"Searching for PCs on your network..."] ;
     }
     else {
+#if !TARGET_OS_TV
         if (@available(iOS 13.0, *)) {
 
             UINavigationBarAppearance* appearance = navBarAppearanceStandard;
@@ -180,16 +313,40 @@ static NSMutableSet* hostList;
             appearance.titleTextAttributes = titleTextAttributes;
             navBarAppearanceStandard = appearance;
         }
+#endif
         /*
         self.navigationController.navigationBar.titleTextAttributes = @{
             NSFontAttributeName: [UIFont systemFontOfSize:24 weight:UIFontWeightSemibold],
             NSForegroundColorAttributeName: ThemeManager.textColor // 可选，设置标题颜色
         };*/
-        self.title = [LocalizationHelper localizedStringForKey: @"Hosts" ];
-        //self.title = nil;
+        title = [LocalizationHelper localizedStringForKey:
+                      (PublicUtils.isTVOS && self->_hostCollectionVC.items.count>0) ? @"" : @"Hosts" ];
+        //title = nil;
     }
+#if !TARGET_OS_TV
+    if (!_selectedHost && [EasyTierNetworkManager shared].discoveryTitle.length) {
+        title = [EasyTierNetworkManager shared].discoveryTitle;
+    }
+#endif
+    animate = !_selectedHost && ([title hasSuffix:@"..."] || [title hasSuffix:@"…"]);
+    if (!_discoveryTitleAnimator) {
+        _discoveryTitleAnimator = [[VLHostDiscoveryTitleAnimator alloc] initWithController:self];
+    }
+    [_discoveryTitleAnimator setTitle:title animated:animate];
     [self applyNavBarAppearance];
 }
+
+#if !TARGET_OS_TV
+- (void)easyTierDiscoveryProgressChanged:(NSNotification *)notification {
+    if (_selectedHost) return;
+    NSString *title = [EasyTierNetworkManager shared].discoveryTitle;
+    if (!title.length) {
+        title = [LocalizationHelper localizedStringForKey:hostList.count == 0 ?
+                 @"Searching for PCs on your network..." : @"Hosts"];
+    }
+    if (![_discoveryTitleAnimator.baseTitle isEqualToString:title]) [self updateTitle];
+}
+#endif
 
 - (void)alreadyPaired {
     BOOL usingCachedAppList = false;
@@ -241,10 +398,14 @@ static NSMutableSet* hostList;
                     [[self activeViewController] presentViewController:applistAlert animated:YES completion:nil];
                 }];
                 host.state = StateOffline;
+                [self hostCardContentsDidChange:host];
             });
         } else {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self updateApplist:[appListResp getAppList] forHost:host];
+                if (host.usesUSBStreamTunnel) {
+                    [self syncUSBAppListToNetworkHosts:host];
+                }
                 
                 if (host != self->_selectedHost) {
                     [self hideLoadingFrame: nil];
@@ -254,10 +415,35 @@ static NSMutableSet* hostList;
                 [self updateAppsForHost:host];
                 [self->_appManager stopRetrieving];
                 [self->_appManager retrieveAssetsFromHost:host];
-                [self hideLoadingFrame: nil];
+                [self hideLoadingFrame:^{
+                    [self->_deeplinkCoordinator appsDidRefreshFor:host];
+                }];
             });
         }
     });
+}
+
+- (void)syncUSBAppListToNetworkHosts:(TemporaryHost *)usbHost {
+    NSArray<TemporaryHost *> *savedHosts;
+    @synchronized (hostList) {
+        savedHosts = [hostList allObjects];
+    }
+    for (TemporaryHost *host in savedHosts) {
+        if (host.usesUSBStreamTunnel || !host.uuid.length ||
+            [host.uuid caseInsensitiveCompare:usbHost.uuid] != NSOrderedSame) continue;
+
+        NSMutableSet<TemporaryApp *> *apps = [NSMutableSet setWithCapacity:usbHost.appList.count];
+        for (TemporaryApp *usbApp in usbHost.appList) {
+            TemporaryApp *app = [[TemporaryApp alloc] init];
+            app.id = usbApp.id;
+            app.name = usbApp.name;
+            app.installPath = usbApp.installPath;
+            app.hdrSupported = usbApp.hdrSupported;
+            [apps addObject:app];
+        }
+        [self updateApplist:apps forHost:host];
+        [self.hostCollectionVC refreshHostCardForHost:host];
+    }
 }
 
 - (void) updateAppEntry:(TemporaryApp*)app forHost:(TemporaryHost*)host {
@@ -332,6 +518,9 @@ static NSMutableSet* hostList;
     host.appList = newHostAppList;
     
     [database updateAppsForExistingHost:host];
+#if !TARGET_OS_TV
+    [DeeplinkCoordinator reconcileShortcutTargetsForHost:host];
+#endif
     
     // This host may be eligible for a shortcut now that the app list
     // has been populated
@@ -339,12 +528,8 @@ static NSMutableSet* hostList;
 }
 
 - (void)switchToHostView {
+    [_deeplinkCoordinator didReturnToHostView];
     _enteredAppView = false;
-#if TARGET_OS_TV
-    // Remove the menu button intercept to allow the app to exit
-    // when at the host selection view.
-    [self.navigationController.view removeGestureRecognizer:_menuRecognizer];
-#endif
     [_appManager stopRetrieving];
     _showHiddenApps = NO;
     _selectedHost = nil;
@@ -352,9 +537,12 @@ static NSMutableSet* hostList;
     
     // [self.collectionView removeFromSuperview]; // necessary for new scroll host view reloading mechanism
     self.hostCollectionVC.view.hidden = NO;
+    if (![self isStreaming]) {
+        [self.hostCollectionVC refreshVisibleHostCards];
+    }
     self.collectionView.hidden = YES;
     [self updateTitle];
-    self.navigationItem.rightBarButtonItems = @[_helpButton, _addHostButton];
+    [self setHostRightBarButtonItems:[self hostPageRightBarButtonItems]];
     self.revealViewController.mainFrameIsInHostView = true;  // to allow orientation change only in app view, tell top view controller the mainframe is not in host view
     
     if (@available(iOS 13.0, *)){
@@ -362,19 +550,36 @@ static NSMutableSet* hostList;
         [ControllerNavigator setUINavigationDelegate:self.isInAppView ? self.hostCollectionVC : self.hostCollectionVC];
         if(ControllerNavigator.radialMenuView.superview) [ControllerNavigator updateRadialMenu];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [ControllerNavigator restoreUINavigationHighlight];
+            if (ControllerNavigator.uiNavigationDelegate == self.hostCollectionVC && ![self isStreaming]) {
+                [ControllerNavigator restoreUINavigationHighlight];
+            }
         });
     }
 }
 
 - (void) receivedAssetForApp:(TemporaryApp*)app {
-    // Update the box art cache now so we don't have to do it
-    // on the main thread
-    [self updateBoxArtCacheForApp:app];
-    
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self.collectionView reloadData];
-    });
+    // Refresh downloaded assets on the same bounded queue as cache prefetches.
+    [_boxArtQueue addOperationWithBlock:^{
+        @autoreleasepool {
+            [self->_boxArtCache removeObjectForKey:app];
+            [self updateBoxArtCacheForApp:app];
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![self isInAppView] || app.host != self->_selectedHost) return;
+                for (UICollectionViewCell* cell in self.collectionView.visibleCells) {
+                    for (UIView* view in cell.subviews) {
+                        if ([view isKindOfClass:[UIAppView class]]) {
+                            UIAppView* appView = (UIAppView*)view;
+                            if (appView.app.host == app.host && [appView.app.id isEqualToString:app.id]) {
+                                [appView updateAppImage];
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }];
 }
 
 - (void)displayDnsFailedDialog {
@@ -387,6 +592,15 @@ static NSMutableSet* hostList;
 }
 
 - (void)switchToAppView{
+#if !TARGET_OS_TV
+    [self dismissUSBTip];
+    if (_selectedHost.usesUSBStreamTunnel && ![USBStreamTunnel isActiveForSessionID:_selectedHost.usbTunnelSessionID]) {
+        [self switchToHostView];
+        [self hideLoadingFrame:nil];
+        return;
+    }
+#endif
+    if (!_openingDeeplinkHost) [_deeplinkCoordinator userWillEnterAppView];
     if (@available(iOS 13.0, *)) {
         [ControllerNavigator setUINavigationDelegate:self];
     }
@@ -404,20 +618,21 @@ static NSMutableSet* hostList;
     // [self.collectionView setContentOffset:CGPointZero animated:NO];
     
     [self attachWaterMark];
-    self.navigationItem.rightBarButtonItems = @[_upButton];
-    self.revealViewController.mainFrameIsInHostView = false;  
+    [self setHostRightBarButtonItems:PublicUtils.isTVOS
+        ? VLBarButtonItems(_upButton, nil) : VLBarButtonItems(_upButton, _hostSettingsButton)];
+    self.revealViewController.mainFrameIsInHostView = false;
     // [self disableNavigation];
     [self updateTitle];
+    if (_openingDeeplinkHost) {
+        [self hideLoadingFrame:^{ [self->_deeplinkCoordinator didEnterDeeplinkAppView]; }];
+    }
     [self alreadyPaired];
+    [self refreshAppCollectionLayout];
     // self.navigationController.navigationBar.backgroundColor = [ThemeManager appBackgroundColor];
     // self.navigationController.navigationBar.translucent = NO;
     //[self applyNavBarAppearance:navBarAppearance];
     
-    
-    dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC));
-    dispatch_after(delayTime, dispatch_get_main_queue(), ^{
-        if(@available(iOS 13.0, *)) if(ControllerUtil.primaryGCController) [ControllerNavigator restoreUINavigationHighlight];
-    });
+    [self refreshAppNavigationHighlight];
 }
 
 - (void)appButtonTappedForHost:(TemporaryHost *)host{
@@ -463,6 +678,9 @@ static NSMutableSet* hostList;
 }
 
 - (void)pairButtonTappedForHost:(TemporaryHost *)host{
+#if !TARGET_OS_TV
+    if (!_etPairPreparation) _etPairPreparation = [[EasyTierNetworkManager shared] beginCriticalActivity:@"pair_preparation"];
+#endif
     _selectedHost = host;
     [self showLoadingFrame: ^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -486,15 +704,63 @@ static NSMutableSet* hostList;
 
             // Exempt this host from discovery while handling the serverinfo request
             [self->_discMan pauseDiscoveryForHost:host];
-            [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
-                                                                fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+            if (host.usesUSBStreamTunnel) {
+                DataManager *dataManager = [[DataManager alloc] init];
+                host.serverCert = [dataManager usbPairingCertificateForHostUUID:host.uuid];
+                [hMan setServerCert:host.serverCert];
+                [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]]];
+                NSString *replyID = [[serverInfoResp getStringTag:@"uniqueid"] trim];
+                BOOL canReusePairing = host.serverCert.length && [serverInfoResp isStatusOk] &&
+                    replyID.length && [replyID caseInsensitiveCompare:host.uuid] == NSOrderedSame &&
+                    [[serverInfoResp getStringTag:@"PairStatus"] isEqualToString:@"1"];
+                if (!canReusePairing) {
+                    if (host.serverCert.length) {
+                        serverInfoResp = [[ServerInfoResponse alloc] init];
+                        [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newHttpServerInfoRequest]]];
+                    }
+                    host.serverCert = nil;
+                    [hMan setServerCert:nil];
+                    NSString *currentID = [[serverInfoResp getStringTag:@"uniqueid"] trim];
+                    if ([serverInfoResp isStatusOk] && currentID.length &&
+                        [currentID caseInsensitiveCompare:host.uuid] != NSOrderedSame) {
+                        NSData *certificate = [dataManager usbPairingCertificateForHostUUID:currentID];
+                        if (certificate.length) {
+                            [hMan setServerCert:certificate];
+                            ServerInfoResponse *verifiedInfo = [[ServerInfoResponse alloc] init];
+                            [hMan executeRequestSynchronously:[HttpRequest requestForResponse:verifiedInfo withUrlRequest:[hMan newServerInfoRequest:false]]];
+                            NSString *verifiedID = [[verifiedInfo getStringTag:@"uniqueid"] trim];
+                            if ([verifiedInfo isStatusOk] && verifiedID.length &&
+                                [verifiedID caseInsensitiveCompare:currentID] == NSOrderedSame &&
+                                [[verifiedInfo getStringTag:@"PairStatus"] isEqualToString:@"1"]) {
+                                host.serverCert = certificate;
+                                serverInfoResp = verifiedInfo;
+                            } else {
+                                [hMan setServerCert:nil];
+                            }
+                        }
+                    }
+                }
+            } else {
+                [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
+                                                                    fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+            }
             [self->_discMan resumeDiscoveryForHost:host];
 
+            NSString *replyID = [[serverInfoResp getStringTag:@"uniqueid"] trim];
+            if (host.usesUSBStreamTunnel && [serverInfoResp isStatusOk] &&
+                ![[NSUUID alloc] initWithUUIDString:replyID ?: @""]) {
+                serverInfoResp.statusCode = 400;
+                serverInfoResp.statusMessage = @"The USB host did not return a valid identity.";
+            }
             if (![serverInfoResp isStatusOk]) {
                 Log(LOG_W, @"Failed to get server info: %@", serverInfoResp.statusMessage);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (host != self->_selectedHost) {
                         [self hideLoadingFrame:nil];
+                        return;
+                    }
+                    if (host.usesUSBStreamTunnel) {
+                        [self displayPairingFailureDialog:serverInfoResp.statusMessage];
                         return;
                     }
 
@@ -512,15 +778,29 @@ static NSMutableSet* hostList;
                     }];
 
                     host.state = StateOffline;
+                    [self hostCardContentsDidChange:host];
                 });
             } else {
                 // Update the host object with this data
+                unsigned short usbHttpsPort = host.httpsPort;
                 [serverInfoResp populateHost:host];
+                if (host.usesUSBStreamTunnel) host.httpsPort = usbHttpsPort;
+                [self hostCardContentsDidChange:host];
+                if (host.usesUSBStreamTunnel && host.serverCert.length && host.pairState == PairStatePaired) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (self->_selectedHost == host) [self switchToAppView];
+                    });
+                    return;
+                }
                 // Only pair when this was the result of explicit user action
                     Log(LOG_I, @"Trying to pairTrying to pair");
                     // Polling the server while pairing causes the server to screw up
                     [self->_discMan stopDiscoveryBlocking];
                     PairManager* pMan = [[PairManager alloc] initWithManager:hMan clientCert:self->_clientCert callback:self];
+                    if (host.usesUSBStreamTunnel) pMan.expectedHostUUID = host.uuid;
+#if !TARGET_OS_TV
+                    if ([[EasyTierNetworkManager shared] isEasyTierAddress:host.activeAddress]) pMan.expectedHostUUID = host.uuid;
+#endif
                     [self->_opQueue addOperation:pMan];
 
             }
@@ -536,11 +816,8 @@ static NSMutableSet* hostList;
     [self.collectionView setCollectionViewLayout:self.collectionViewLayout];
     [self.collectionView reloadData]; //for new scroll host view reloading mechanism
     [self.view addSubview:self.collectionView]; //for new scroll host view reloading mechanism
-    
-#if TARGET_OS_TV
-    // Intercept the menu key to go back to the host page
-    [self.navigationController.view addGestureRecognizer:_menuRecognizer];
-#endif
+    [self constrainIPhoneAppViewToSafeArea];
+    [self refreshAppNavigationHighlight];
     
     // 若未在线或未配对, 有以下:
     
@@ -590,10 +867,12 @@ static NSMutableSet* hostList;
                         [self switchToHostView];
                     }];
                     host.state = StateOffline;
+                    [self hostCardContentsDidChange:host];
                 });
             } else {
                 // Update the host object with this data
                 [serverInfoResp populateHost:host];
+                [self hostCardContentsDidChange:host];
                 if (host.pairState == PairStatePaired) {
                     Log(LOG_I, @"Already Paired");
                     [self alreadyPaired];
@@ -658,6 +937,15 @@ static NSMutableSet* hostList;
     }
     
     UIAlertController* longClickAlert = [UIAlertController alertControllerWithTitle:host.name message:message preferredStyle:UIAlertControllerStyleActionSheet];
+    UIViewController *presenter = [self activeViewController];
+
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        __weak UIAlertController *hostMenu = longClickAlert;
+        __weak UIViewController *hostMenuPresenter = presenter;
+        [longClickAlert addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Host Settings"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [HostSettingsSwiftUI presentForHost:host address:hostAddress from:hostMenuPresenter afterMenu:hostMenu];
+        }]];
+    }
 
     if (host.state != StateOnline) {
         [longClickAlert addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Wake PC"] style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
@@ -726,11 +1014,20 @@ static NSMutableSet* hostList;
         }]];
     }*/
 #endif
+    if (host.pairState == PairStatePaired) {
+        [DeeplinkCoordinator addLinkActionTo:longClickAlert presenter:self host:host appID:nil];
+    }
     [longClickAlert addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Remove Host"] style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {   // host removed here
+#if !TARGET_OS_TV
+        [[EasyTierNetworkManager shared] suppressHostUUID:host.uuid];
+#endif
         [self->_discMan removeHostFromDiscovery:host];
         [self.hostCollectionVC removeHost:host];
         DataManager* dataMan = [[DataManager alloc] init];
         [dataMan removeHost:host];
+#if !TARGET_OS_TV
+        [DeeplinkCoordinator removeShortcutTargetsForHost:host];
+#endif
         @synchronized(hostList) {
             [hostList removeObject:host];
             [self updateAllHosts:[hostList allObjects]];
@@ -743,27 +1040,40 @@ static NSMutableSet* hostList;
     longClickAlert.popoverPresentationController.sourceView = view;
     
     longClickAlert.popoverPresentationController.sourceRect = CGRectMake(view.bounds.size.width / 2.0, view.bounds.size.height / 2.0, 1.0, 1.0); // center of the view
-    [[self activeViewController] presentViewController:longClickAlert animated:YES completion:nil];
+    [presenter presentViewController:longClickAlert animated:YES completion:nil];
 }
 
 - (void) addHostTapped {
+    [self applyThemeToNavigationControls];
     Log(LOG_D, @"Tapped add host");
     GenericUtils.autoPopSoftKeyboard = !PublicUtils.isIPhone;
     UIAlertController* alertController = [UIAlertController alertControllerWithTitle:[LocalizationHelper localizedStringForKey:@"Add Host Manually"]
-                                                                             message:[LocalizationHelper localizedStringForKey:@"Enter IP address to add host manually"]
+                                                                             message:[LocalizationHelper localizedStringForKey:PublicUtils.isTVOS ? @"tvOSManualIpTip" : @"Enter IP address to add host manually"]
                                                                       preferredStyle:UIAlertControllerStyleAlert];
 
     [alertController addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = @"192.168.0.100 or [2001:db8::1]";
+        textField.placeholder = PublicUtils.isTVOS ? @"Enter host IP for VoidLink TV from iPhone/iPad" : @"192.168.0.100 or [2001:db8::1]";
         textField.keyboardType = UIKeyboardTypeASCIICapable;
         textField.autocorrectionType = UITextAutocorrectionTypeNo;
         textField.spellCheckingType = UITextSpellCheckingTypeNo;
         textField.delegate = self;
+        if(PublicUtils.isTVOS){
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [textField becomeFirstResponder];
+            });
+        }
     }];
 
-    [alertController addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Cancel"]
-                                                        style:UIAlertActionStyleCancel
-                                                      handler:nil]];
+#if !TARGET_OS_TV
+    if (@available(iOS 15.0, *)) {
+        [alertController addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Add EasyTier Network"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [EasyTierNetworksViewController presentFrom:self];
+        }]];
+    } else {
+        [alertController addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Cancel"]
+                                                         style:UIAlertActionStyleCancel handler:nil]];
+    }
+#endif
 
     [alertController addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Ok"]
                                                         style:UIAlertActionStyleDefault
@@ -815,6 +1125,9 @@ static NSMutableSet* hostList;
 }
 
 - (void) prepareToStreamApp:(TemporaryApp *)app {
+#if !TARGET_OS_TV
+    if (!_etStreamPreparation) _etStreamPreparation = [[EasyTierNetworkManager shared] beginCriticalActivity:@"stream_preparation"];
+#endif
     
     self.navigationController.navigationBar.hidden = true;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -826,15 +1139,24 @@ static NSMutableSet* hostList;
     self.revealViewController.isStreaming = true; // tell the revealViewController streaming is started.
     _streamConfig = [[StreamConfiguration alloc] init];
     _streamConfig.host = app.host.activeAddress;
+#if !TARGET_OS_TV
+    if ([[EasyTierNetworkManager shared] isEasyTierAddress:_streamConfig.host]) {
+        _streamConfig.easyTierEndpoint = _streamConfig.host;
+    }
+#endif
+    _streamConfig.hostUUID = app.host.uuid;
+    [[[DataManager alloc] init] applyHostDisplaySettingsToStream:_streamConfig host:app.host];
+    _streamConfig.usbTunnelSessionID = app.host.usbTunnelSessionID;
+    _streamConfig.usesUSBStreamTunnel = app.host.usesUSBStreamTunnel;
     _streamConfig.httpsPort = app.host.httpsPort;
     _streamConfig.appID = app.id;
     _streamConfig.appName = app.name;
     _streamConfig.serverCert = app.host.serverCert;
     _streamConfig.serverCodecModeSupport = app.host.serverCodecModeSupport;
-    [self reloadStreamConfig];
+    [self reloadStreamConfig:app];
 }
 
-- (void) reloadStreamConfig {
+- (void) reloadStreamConfig:(TemporaryApp *)app {
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* streamSettings = [dataMan getSettings];
     [VideoDecoderRenderer setFrameInterpolationEnabled: streamSettings.framePacingMode.intValue == FramePacingModeInterpolation];
@@ -852,10 +1174,23 @@ static NSMutableSet* hostList;
         }
     }
     
-    _streamConfig.height = streamSettings.height.intValue;
-    _streamConfig.width = streamSettings.width.intValue;
+    if(app){
+        _streamConfig.height = streamSettings.height.intValue;
+        _streamConfig.width = streamSettings.width.intValue;
+        
+        NSArray<HostCustomResolution *> *hostResolutions = app.host.customResolutions;
+        NSInteger selectedResolutionIndex = app.host.selectedResolutionIndex;
+        if (selectedResolutionIndex >= 0 && selectedResolutionIndex < hostResolutions.count) {
+            CMVideoDimensions resolution = hostResolutions[selectedResolutionIndex].dimensions;
+            if (resolution.width > 0 && resolution.height > 0) {
+                _streamConfig.width = resolution.width;
+                _streamConfig.height = resolution.height;
+            }
+        }
+        
+        NSLog(@"target resolution %d, %d", _streamConfig.width, _streamConfig.height);
+    }
     
-    NSLog(@"saveSettings.width %d, %d", _streamConfig.width, _streamConfig.height);
 #if TARGET_OS_TV
     // Don't allow streaming 4K on the Apple TV HD
     struct utsname systemInfo;
@@ -867,7 +1202,8 @@ static NSMutableSet* hostList;
     }
 #endif
     
-    _streamConfig.bitRate = [streamSettings.bitrate intValue];
+    int bitrateKbps = streamSettings.bitrate.intValue;
+    _streamConfig.bitRate = _streamConfig.usesUSBStreamTunnel ? MIN(bitrateKbps, USBStreamMaxBitrateKbps) : bitrateKbps;
     _streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     _streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
     _streamConfig.redirectMic = streamSettings.redirectMic;
@@ -901,21 +1237,21 @@ static NSMutableSet* hostList;
     int numberOfChannels = MIN([streamSettings.audioConfig intValue], physicalOutputChannels);
     
     Log(LOG_I, @"Selected number of audio channels %d", numberOfChannels);
-    if (numberOfChannels >= 8) {
+    if (numberOfChannels >= AudioConfigSDL71) {
         _streamConfig.audioConfiguration = AUDIO_CONFIGURATION_71_SURROUND;
     }
-    else if (numberOfChannels >= 6) {
+    else if (numberOfChannels >= AudioConfigSDL51) {
         _streamConfig.audioConfiguration = AUDIO_CONFIGURATION_51_SURROUND;
     }
     else {
         _streamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
     }
     
-    Connection.useSystemAudioEngine = streamSettings.audioConfig.intValue == 2;
+    Connection.useSystemAudioEngine = streamSettings.audioConfig.intValue == AudioConfigStereo;
     
     bool sdrPerformanceWorkaround = false;
     switch (streamSettings.preferredCodec) {
-        case CODEC_PREF_AV1:
+        case TemporarySettingsCodecPreferenceAv1:
 #if defined(__IPHONE_16_0) || defined(__TVOS_16_0)
             if (VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
                 _streamConfig.fullColorRange = false;
@@ -930,8 +1266,8 @@ static NSMutableSet* hostList;
 #endif
             // Fall-through
             
-        case CODEC_PREF_AUTO:
-        case CODEC_PREF_HEVC:
+        case TemporarySettingsCodecPreferenceAuto:
+        case TemporarySettingsCodecPreferenceHevc:
             if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
                 if (streamSettings.enableYUV444) {
                     if(sdrPerformanceWorkaround && [Utils hdrSupported]) _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265_REXT10_444; // 8bit performance degradation workaround
@@ -945,7 +1281,7 @@ static NSMutableSet* hostList;
             }
             // Fall-through
             
-        case CODEC_PREF_H264:
+        case TemporarySettingsCodecPreferenceH264:
             if (streamSettings.enableYUV444) {
                 _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_H264_HIGH8_444;
             } else {
@@ -985,12 +1321,11 @@ static NSMutableSet* hostList;
 }
 
 - (NSInteger)requestForBitrate:(NSInteger)bitrateKbps{
-    HttpManager* hMan = [[HttpManager alloc] initWithHost:launchedApp.host];
-    HttpResponse* bitrateResponse = [[HttpResponse alloc] init];
-    HttpRequest* bitrateRequest = [HttpRequest requestForResponse: bitrateResponse withUrlRequest:[hMan newBirateRequest:bitrateKbps forClient:@"unknown"]];
-    [hMan executeRequestSynchronously:bitrateRequest];
-    NSLog(@"bitrate request status code: %ld", (long)bitrateResponse.statusCode);
-    return bitrateResponse.statusCode;
+    TemporaryHost *host = launchedApp.host;
+    if (host.usesUSBStreamTunnel) {
+        bitrateKbps = MIN(bitrateKbps, (NSInteger)USBStreamMaxBitrateKbps);
+    }
+    return [FoundationSunUtils requestBitrateForHost:host bitrate:bitrateKbps clientName:@"VoidLink"];
 }
 
 - (HttpResponse* )requestToQuitApp:(TemporaryApp* )app{
@@ -1001,47 +1336,84 @@ static NSMutableSet* hostList;
     // Exempt this host from discovery while handling the quit operation
     [self->_discMan pauseDiscoveryForHost:app.host];
     [hMan executeRequestSynchronously:quitRequest];
+    if (quitResponse.statusCode == 200 && [[[quitResponse getStringTag:@"cancel"] trim] isEqualToString:@"0"]) {
+        quitResponse.statusCode = 599;
+    }
     if (quitResponse.statusCode == 200) {
-        ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
-        [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
-                                                            fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
-        if (![serverInfoResp isStatusOk] || [[serverInfoResp getStringTag:@"state"] hasSuffix:@"_SERVER_BUSY"]) {
-            // On newer GFE versions, the quit request succeeds even though the app doesn't
-            // really quit if another client tries to kill your app. We'll patch the response
-            // to look like the old error in that case, so the UI behaves.
-            quitResponse.statusCode = 599;
-        }
-        else if ([serverInfoResp isStatusOk]) {
-            // Update the host object with this info
-            [serverInfoResp populateHost:app.host];
+        // /cancel acknowledges the request before Sunshine finishes shutting down.
+        const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC);
+        const NSTimeInterval end = NSProcessInfo.processInfo.systemUptime + 12;
+        BOOL fastFail = NO;
+        for (;;) {
+            ServerInfoResponse *info = [[ServerInfoResponse alloc] init];
+            HttpRequest *request = [HttpRequest requestForResponse:info
+                                                  withUrlRequest:[hMan newServerInfoRequest:fastFail]
+                                                   fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest:fastFail]];
+            [hMan executeRequestSynchronously:request deadline:deadline];
+            NSString *state = [[info getStringTag:@"state"] trim];
+            if ([info isStatusOk] && state.length > @"_SERVER_FREE".length && [state hasSuffix:@"_SERVER_FREE"]) {
+                [info populateHost:app.host];
+                [self hostCardContentsDidChange:app.host];
+                break;
+            }
+            BOOL sunshineBusy = [info isStatusOk] && [state isEqualToString:@"SUNSHINE_SERVER_BUSY"];
+            if (([info isStatusOk] && [state hasSuffix:@"_SERVER_BUSY"] && !sunshineBusy) ||
+                (info.statusCode >= 400 && info.statusCode < 500) ||
+                (!sunshineBusy && app.host.isNvidiaServerSoftware)) {
+                quitResponse.statusCode = [info isStatusOk] ? 599 : info.statusCode;
+                quitResponse.statusMessage = info.statusMessage;
+                break;
+            }
+            if (NSProcessInfo.processInfo.systemUptime + 1 >= end) {
+                quitResponse.statusCode = NSURLErrorTimedOut;
+                quitResponse.statusMessage = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil].localizedDescription;
+                break;
+            }
+            [NSThread sleepForTimeInterval:1];
+            fastFail = YES;
         }
     }
     [self->_discMan resumeDiscoveryForHost:app.host];
     return quitResponse;
 }
 
-- (void)quitApp:(TemporaryApp* )app{
-    if(!app) return;
-    if(![PublicUtils hasNoPresentedVC:self]) return;
-    [self showLoadingFrame: ^{
+- (void)quitApp:(TemporaryApp *)app {
+    if (!app || ![PublicUtils hasNoPresentedVC:self]) return;
+    [self quitApp:app completion:^(BOOL success) {}];
+}
+
+- (void)quitApp:(TemporaryApp *)app completion:(void (^)(BOOL))completion {
+    [self quitApp:app showLoadingFrame:YES completion:completion];
+}
+
+- (void)quitApp:(TemporaryApp *)app showLoadingFrame:(BOOL)showLoadingFrame completion:(void (^)(BOOL))completion {
+    if (!app) { completion(NO); return; }
+    void (^quit)(void) = ^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            HttpResponse* quitResponse = [self requestToQuitApp:app];
-            // If it fails, display an error and stop the current operation
-            if (quitResponse.statusCode != 200) {
-                UIAlertController* alert = [UIAlertController alertControllerWithTitle:[LocalizationHelper localizedStringForKey:@"Quitting App Failed"]
-                                                                               message:[LocalizationHelper localizedStringForKey:@"Failed to quit app. If this app was started by another device, you'll need to quit from that device."]
-                                                     preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Ok"] style:UIAlertActionStyleDefault handler:nil]];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self updateAppsForHost:app.host];
-                    [self hideLoadingFrame: ^{
+            HttpResponse *response = [self requestToQuitApp:app];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                BOOL success = response.statusCode == 200;
+                // Host settings owns its inline progress and failure presentation.
+                if (!showLoadingFrame) {
+                    completion(success);
+                    return;
+                }
+                [self hideLoadingFrame:^{
+                    if (!success) {
+                        [self updateAppsForHost:app.host];
+                        NSString *message = response.statusCode == NSURLErrorTimedOut ? response.statusMessage :
+                            [LocalizationHelper localizedStringForKey:@"Failed to quit app. If this app was started by another device, you'll need to quit from that device."];
+                        UIAlertController *alert = [UIAlertController alertControllerWithTitle:[LocalizationHelper localizedStringForKey:@"Quitting App Failed"] message:message preferredStyle:UIAlertControllerStyleAlert];
+                        [alert addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Ok"] style:UIAlertActionStyleDefault handler:nil]];
                         [[self activeViewController] presentViewController:alert animated:YES completion:nil];
-                    }];
-                });
-            }
-            else dispatch_async(dispatch_get_main_queue(), ^{[self hideLoadingFrame:nil];});
+                    }
+                    completion(success);
+                }];
+            });
         });
-    }];
+    };
+    if (showLoadingFrame) [self showLoadingFrame:quit];
+    else quit();
 }
 
 - (void)quitLaunchedApp {
@@ -1049,40 +1421,9 @@ static NSMutableSet* hostList;
 }
 
 - (void)quitRunningAppAndStart:(TemporaryApp *)app {
-    TemporaryApp* currentRunningApp = [self findRunningApp:app.host];
-    [self showLoadingFrame: ^{
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            HttpResponse* quitResponse = [self requestToQuitApp:app];
-            // If it fails, display an error and stop the current operation
-            if (quitResponse.statusCode != 200) {
-                UIAlertController* alert = [UIAlertController alertControllerWithTitle:[LocalizationHelper localizedStringForKey:@"Quitting App Failed"]
-                                                                               message:[LocalizationHelper localizedStringForKey:@"Failed to quit app. If this app was started by another device, you'll need to quit from that device."]
-                                                     preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Ok"] style:UIAlertActionStyleDefault handler:nil]];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self updateAppsForHost:app.host];
-                    [self hideLoadingFrame: ^{
-                        [[self activeViewController] presentViewController:alert animated:YES completion:nil];
-                    }];
-                });
-            }
-            else {
-                app.host.currentGame = @"0";
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    // If it succeeds and we're to start streaming, segue to the stream
-                    if (![app.id isEqualToString:currentRunningApp.id]) {
-                        [self prepareToStreamApp:app];
-                        [self hideLoadingFrame: ^{
-                            [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
-                        }];
-                    }
-                    else {
-                        // Otherwise, just hide the loading icon
-                        [self hideLoadingFrame:nil];
-                    }
-                });
-            }
-        });
+    TemporaryApp *current = [self findRunningApp:app.host];
+    [self quitApp:app completion:^(BOOL success) {
+        if (success && ![app.id isEqualToString:current.id]) [self launchApp:app];
     }];
 }
 
@@ -1145,42 +1486,12 @@ static NSMutableSet* hostList;
         [alertController addAction:[UIAlertAction actionWithTitle:
                                     [app.id isEqualToString:currentApp.id] ? [LocalizationHelper localizedStringForKey:@"Quit App"] : [LocalizationHelper localizedStringForKey:@"Quit Running App and Start"] style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action){
                                         Log(LOG_I, @"Quitting application: %@", currentApp.name);
-                                        [self showLoadingFrame: ^{
-                                            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                                                HttpResponse* quitResponse = [self requestToQuitApp:app];
-                                                // If it fails, display an error and stop the current operation
-                                                if (quitResponse.statusCode != 200) {
-                                                    UIAlertController* alert = [UIAlertController alertControllerWithTitle:[LocalizationHelper localizedStringForKey:@"Quitting App Failed"]
-                                                                                                                   message:[LocalizationHelper localizedStringForKey:@"Failed to quit app. If this app was started by another device, you'll need to quit from that device."]
-                                                                                         preferredStyle:UIAlertControllerStyleAlert];
-                                                    [alert addAction:[UIAlertAction actionWithTitle:[LocalizationHelper localizedStringForKey:@"Ok"] style:UIAlertActionStyleDefault handler:nil]];
-                                                    dispatch_async(dispatch_get_main_queue(), ^{
-                                                        [self updateAppsForHost:app.host];
-                                                        [self hideLoadingFrame: ^{
-                                                            [[self activeViewController] presentViewController:alert animated:YES completion:nil];
-                                                        }];
-                                                    });
-                                                }
-                                                else {
-                                                    app.host.currentGame = @"0";
-                                                    dispatch_async(dispatch_get_main_queue(), ^{
-                                                        // If it succeeds and we're to start streaming, segue to the stream
-                                                        if (![app.id isEqualToString:currentApp.id]) {
-                                                            [self prepareToStreamApp:app];
-                                                            [self hideLoadingFrame: ^{
-                                                                [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
-                                                            }];
-                                                        }
-                                                        else {
-                                                            // Otherwise, just hide the loading icon
-                                                            [self hideLoadingFrame:nil];
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        }];
-                                        
+                                        [self quitRunningAppAndStart:app];
                                     }]];
+    }
+
+    if (app.host && app.id.length > 0) {
+        [DeeplinkCoordinator addLinkActionTo:alertController presenter:self host:app.host appID:app.id];
     }
 
     if (currentApp == nil || ![app.id isEqualToString:currentApp.id] || app.hidden) {
@@ -1236,7 +1547,6 @@ static NSMutableSet* hostList;
     return nil;
 }
 
-#if !TARGET_OS_TV
 
 - (void)expandSettingsView { //simulate pressing the setting button, called from setting view controller.
     if (currentPosition == FrontViewPositionLeft) {
@@ -1250,35 +1560,20 @@ static NSMutableSet* hostList;
     }
 }
 
-- (void)profilesButtonTapped {
-    if([GenericUtils isFirstTappingGameProfileSelectorFromMainFrame]){
-        
-        DataManager* dataMan = [[DataManager alloc] init];
-        Settings* settings = [dataMan retrieveSettings];
-
-        
-        NSString* edgeSide = settings.slideToSettingsScreenEdge.intValue != UIRectEdgeLeft ? [LocalizationHelper localizedStringForKey:@"left"] : [LocalizationHelper localizedStringForKey:@"right"];
-        NSString* slideDist = [NSString stringWithFormat:@"%d%%", (int)(settings.slideToSettingsDistance.floatValue*100)];
-
-        [AlertControllerUtil showAlertIn:self
-                                        title:[LocalizationHelper localizedStringForKey:@"Game Profile"]
-                                      message:[LocalizationHelper localizedStringForKey:@"gameProfileIntroduction", edgeSide, slideDist]
-                                   withCancel:NO
-                                  buttonTitle:[LocalizationHelper localizedStringForKey:@"Got it!"]
-                                    countdown:6
-                                       action:^{}
-                                   completion:^{
-            [self openGameProfileSeletorWithAnimated:false];
-        }];
-    }
-    else [self openGameProfileSeletorWithAnimated:false];
-}
-
 - (void)openGameProfileSeletorWithAnimated:(bool)animated {
     if(self.settingsViewController){
         [self.settingsViewController mainFrameGameProfileButtonTapped:animated];
         return;
     }
+
+#if TARGET_OS_TV
+    ProfileSelectorViewController *profileSelectorVC = [[ProfileSelectorViewController alloc] init];
+    profileSelectorVC.loadingMode = ProfileSelectorLoadingModeSelectProfileFromMainFrame;
+    profileSelectorVC.modalPresentationStyle = UIModalPresentationOverCurrentContext;
+    self.gameProfileSelectorVC = profileSelectorVC;
+    [self presentViewController:profileSelectorVC animated:animated completion:nil];
+    
+#else
     
     LayoutOnScreenControlsViewController* layoutToolVC;
     BOOL isIPhone = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone);
@@ -1303,7 +1598,35 @@ static NSMutableSet* hostList;
     [self presentViewController:layoutToolVC animated:false completion:^{
         [layoutToolVC presentProfileSelectorWith:ProfileSelectorLoadingModeSelectProfileFromMainFrame animated:animated];
     }];
+#endif
 }
+
+#if !TARGET_OS_TV
+- (void)profilesButtonTapped {
+    if([GenericUtils isFirstTappingGameProfileSelectorFromMainFrame]){
+        
+        DataManager* dataMan = [[DataManager alloc] init];
+        Settings* settings = [dataMan retrieveSettings];
+
+        
+        NSString* edgeSide = settings.slideToSettingsScreenEdge.intValue != UIRectEdgeLeft ? [LocalizationHelper localizedStringForKey:@"left"] : [LocalizationHelper localizedStringForKey:@"right"];
+        NSString* slideDist = [NSString stringWithFormat:@"%d%%", (int)(settings.slideToSettingsDistance.floatValue*100)];
+
+        [AlertControllerUtil showAlertIn:self
+                                        title:[LocalizationHelper localizedStringForKey:@"Game Profile"]
+                                      message:[LocalizationHelper localizedStringForKey:@"gameProfileIntroduction", edgeSide, slideDist]
+                                   withCancel:NO
+                                  buttonTitle:[LocalizationHelper localizedStringForKey:@"Got it!"]
+                                    countdown:6
+                                       action:^{}
+                                   completion:^{
+            [self openGameProfileSeletorWithAnimated:false];
+        }];
+    }
+    else [self openGameProfileSeletorWithAnimated:false];
+}
+
+#endif
 
 // currently obselete:
 - (void) setNeedsUpdateAllowedOrientation{
@@ -1319,18 +1642,23 @@ static NSMutableSet* hostList;
     revealController.navBarMenuDelegate = self.settingsViewController;
     
     _settingsViewExpanded = position != FrontViewPositionLeft;
+    [self.settingsViewController settingsTipMenuWillMoveWithOpening:_settingsViewExpanded];
     if (position == FrontViewPositionLeft) {
         if (@available(iOS 13.0, *)){
             self.settingsExpandedInStreamView = false;
             if(!self.revealViewController.isStreaming) [ControllerNavigator setUINavigationDelegate: self.isInAppView ? self : self.hostCollectionVC];
             else [ControllerNavigator setUINavigationDelegate: [StreamFrameViewController sharedInstance]];
         }
+#if !TARGET_OS_TV
         if (@available(iOS 26.0, *)) {
             _settingsButton.sharesBackground = false;
             _profilesButton.sharesBackground = false;
         }
-        self.navigationItem.leftBarButtonItems = @[_settingsButton, _profilesButton];
-        
+#endif
+        self.navigationItem.leftBarButtonItems = PublicUtils.isTVOS
+        ? VLBarButtonItems(_settingsButton, nil)
+        : VLBarButtonItems(_settingsButton, _profilesButton);
+
         if(streamFrameViewController.streamMan){
             // NSLog(@"setNeedRequeuing %f", CACurrentMediaTime());
             double delayInSeconds = 0.1;
@@ -1341,9 +1669,14 @@ static NSMutableSet* hostList;
         }
     }
     else {
+#if TARGET_OS_TV
+        [self.settingsViewController consumeTvOSInitialSettingsSnapshotForMenuPresentation];
+#endif
         if(self.revealViewController.isStreaming) self.settingsExpandedInStreamView = true; //notify mainFrameViewContorller that this is a setting expansion in stream view, some settings shall be disabled.
         if (@available(iOS 13.0, *)) [ControllerNavigator setUINavigationDelegate:self.settingsViewController];
-        self.navigationItem.leftBarButtonItems = @[_profilesButton];
+        self.navigationItem.leftBarButtonItems = PublicUtils.isTVOS
+        ? VLBarButtonItems(nil, nil)
+        : VLBarButtonItems(_profilesButton, nil);
         [self.settingsViewController updateTheme];
     }
 
@@ -1356,77 +1689,16 @@ static NSMutableSet* hostList;
     // TemporarySettings* currentSettings = [dataMan getSettings];
 
     [streamFrameViewController setUserInteractionEnabledForStreamView:!_settingsExpandedInStreamView || position == FrontViewPositionLeft];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.resolutionStack];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.fpsStack];
-    // [self.settingsViewController widget:self.settingsViewController.bitrateSlider setEnabled:!self.settingsExpandedInStreamView];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.optimizeGamesStack];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.audioOnPcStack];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.sdrPerformanceWorkaroundStack];
-    // [self.settingsViewController.touchModeSelector1 setEnabled:!_settingsExpandedInStreamView || !(self.settingsViewController.touchModeSelector1.selectedSegmentIndex == AbsoluteTouch && !self.settingsViewController.passthroughGesturesSwitch.isOn)];
-    // [self.settingsViewController.touchModeSelector2 setEnabled:self.settingsViewController.touchModeSelector1.enabled];
-    
-    [self.settingsViewController.codecSelector setEnabled:!_settingsExpandedInStreamView];
-    if(_settingsExpandedInStreamView){
-        [self.settingsViewController.yuv444Switch setEnabled:NO];
-        [self.settingsViewController.fullColorRangeSwitch setEnabled:NO];
-        [self.settingsViewController.hdrSwitch setEnabled:NO];
-    }
-    else [self.settingsViewController updateCodecDependentSwitches];
-    
-    [self.settingsViewController.gyroModeSelector setEnabled:!_settingsExpandedInStreamView || ![streamFrameViewController shallDisableGyroHotSwitch]];
-    [self.settingsViewController.emulatedControllerTypeSelector setEnabled:!_settingsExpandedInStreamView];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.citrixX1MouseStack];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.externalDisplayModeStack];
-    
-    if(self.settingsViewController.audioConfigSelector.numberOfSegments>2){
-        if(_settingsExpandedInStreamView){
-            if(self.settingsViewController.audioConfigSelector.selectedSegmentIndex>=2){
-                [self.settingsViewController.audioConfigSelector setEnabled:false];
+    if (@available(iOS 14.0, *)) {
+        if (self.settingsViewController.usesSwiftUISettings) {
+            [self.settingsViewController updateSwiftUISettingsStreamingState:revealController.isStreaming
+                                                               menuIsOpening:position != FrontViewPositionLeft];
+            if (position != FrontViewPositionLeft && ControllerUtil.primaryGCController) {
+                [ControllerNavigator restoreUINavigationHighlight];
             }
-            else {
-                [self.settingsViewController.audioConfigSelector setEnabled:false forSegmentAtIndex:2];
-                [self.settingsViewController.audioConfigSelector setEnabled:false forSegmentAtIndex:3];
-            }
-        }
-        else{
-            [self.settingsViewController.audioConfigSelector setEnabled:true];
-            [self.settingsViewController.audioConfigSelector setEnabled:true forSegmentAtIndex:2];
-            [self.settingsViewController.audioConfigSelector setEnabled:true forSegmentAtIndex:3];
+            return;
         }
     }
-    
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.duckOtherAppStack];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.pipStack];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView forStack:self.settingsViewController.appThemeStack];
-    [self.settingsViewController.renderingBackendSelector setEnabled:!_settingsExpandedInStreamView];
-    // Enable frame pacing mode selector only if not in stream view AND not in performance mode
-    BOOL shouldEnableFrameQueueSettings = !_settingsExpandedInStreamView && (self.settingsViewController.renderingBackendSelector.selectedSegmentIndex != RENDER_METAL);
-    // [self.settingsViewController.framePacingModeSelector setEnabled:shouldEnableFrameQueueSettings];
-    
-    if(self.settingsViewController.framePacingModeSelector.selectedSegmentIndex != FramePacingModeOff
-       && self.settingsViewController.framePacingModeSelector.selectedSegmentIndex != FramePacingModeLegacy) {
-        [self.settingsViewController.framePacingModeSelector setEnabled:!_settingsExpandedInStreamView forSegmentAtIndex:FramePacingModeOff];
-        [self.settingsViewController.framePacingModeSelector setEnabled:!_settingsExpandedInStreamView forSegmentAtIndex:FramePacingModeLegacy];
-    }
-    else [self.settingsViewController.framePacingModeSelector setEnabled:!_settingsExpandedInStreamView];
-    
-    if(FrameInterpolator.deviceSupportsInterpolation){
-        [self.settingsViewController.framePacingModeSelector setEnabled:_settingsViewController.framerateSelector.selectedSegmentIndex != _settingsViewController.framerateSelector.numberOfSegments-1
-         || !self.isStreaming forSegmentAtIndex:FramePacingModeInterpolation];
-    }
-
-    // [self.settingsViewController.frameTimebaseSwitch setEnabled:shouldEnableFramePacing];
-    [self.settingsViewController.asyncFrameDequeueSwitch setEnabled:shouldEnableFrameQueueSettings];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView || !(shouldEnableFrameQueueSettings && self.settingsViewController.framePacingModeSelector.selectedSegmentIndex == FramePacingModeQueue) forStack:self.settingsViewController.frameQueueSizeStack];
-    [self.settingsViewController setHidden:!(self.settingsViewController.framePacingModeSelector.selectedSegmentIndex == FramePacingModeInterpolation) forStack:self.settingsViewController.interpolationLevelStack];
-    [self.settingsViewController setHidden:_settingsExpandedInStreamView || !(self.settingsViewController.framePacingModeSelector.selectedSegmentIndex == FramePacingModeInterpolation) forStack:self.settingsViewController.streamDimensionScaleStack];
-
-    // Disable mic switch if sunshine does not support mic redirection
-    [self.settingsViewController.redirectMicSwitch setEnabled:!_settingsExpandedInStreamView||streamFrameViewController.micStreamInitialized];
-    if(_settingsExpandedInStreamView && !streamFrameViewController.micStreamInitialized) [self.settingsViewController.redirectMicSwitch setOn:false];
-    [self.settingsViewController setHidden:!self.settingsViewController.redirectMicSwitch.isOn forStack:self.settingsViewController.useBuiltinMicStack];
-    [self.settingsViewController.useBuiltinMicSwitch setEnabled:!_settingsExpandedInStreamView];
-    // [self.settingsViewController.passthroughGesturesSwitch setEnabled:!_settingsExpandedInStreamView];
 }
 
 - (void)revealController:(SWRevealViewController *)revealController didMoveToPosition:(FrontViewPosition)position {
@@ -1442,10 +1714,17 @@ static NSMutableSet* hostList;
     }
     
     currentPosition = position;
-}
+#if !TARGET_OS_TV
+    [streamFrameViewController onboardingSettingsDidChangeExpanded:position != FrontViewPositionLeft];
 #endif
+}
+// #endif
 
 #if TARGET_OS_TV
+- (void)profilesButtonTapped {
+    [self openGameProfileSeletorWithAnimated:true];
+}
+
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     [self appClicked:self.sortedAppList[indexPath.row] view:nil];
 }
@@ -1465,16 +1744,170 @@ static NSMutableSet* hostList;
 }
 
 - (void) hideLoadingFrame:(void (^)(void))completion {
+#if !TARGET_OS_TV
+    [[EasyTierNetworkManager shared] endCriticalActivity:_etPairPreparation];
+    _etPairPreparation = nil;
+#endif
     [self enableNavigation];
     [_loadingFrame dismissLoadingFrame:completion];
 }
 
 - (void)adjustScrollViewForSafeArea:(UIScrollView*)view {
     if (@available(iOS 11.0, *)) {
-        if (self.view.safeAreaInsets.left >= 20 || self.view.safeAreaInsets.right >= 20) {
-            view.contentInset = UIEdgeInsetsMake(0, 20, 0, 20);
+        BOOL needsHorizontalInset = self.view.safeAreaInsets.left >= 20 || self.view.safeAreaInsets.right >= 20;
+#if !TARGET_OS_TV
+        if ((PublicUtils.isIPhone && !PublicUtils.isFoldableIPhone) ||
+            UIInterfaceOrientationIsPortrait([self appViewInterfaceOrientation])) {
+            // Make the compact portrait layout explicit, including on first entry.
+            needsHorizontalInset = YES;
+        }
+#endif
+        UIEdgeInsets insets = view.contentInset;
+        insets.left = insets.right = needsHorizontalInset ? 20 : 0;
+        if (!UIEdgeInsetsEqualToEdgeInsets(view.contentInset, insets)) {
+            view.contentInset = insets;
         }
     }
+}
+
+#if !TARGET_OS_TV
+- (UIInterfaceOrientation)appViewInterfaceOrientation {
+    if (@available(iOS 26.0, *)) {
+        return self.view.window.windowScene.effectiveGeometry.interfaceOrientation;
+    } else if (@available(iOS 13.0, *)) {
+        return self.view.window.windowScene.interfaceOrientation;
+    } else {
+        return UIApplication.sharedApplication.statusBarOrientation;
+    }
+}
+#endif
+
+- (void)constrainIPhoneAppViewToSafeArea {
+    /*
+    if(!PublicUtils.isIPhone) {
+        [self logAppCollectionLayout:@"skip-not-iphone"];
+        return;
+    }
+    if (self.collectionView == self.view || self.collectionView.superview != self.view) {
+        [self logAppCollectionLayout:@"skip-hierarchy"];
+        return;
+    } */
+    CGFloat horizontalInset = 0;
+    if (!PublicUtils.isFoldableIPhone) {
+#if !TARGET_OS_TV
+        UIInterfaceOrientation orientation = [self appViewInterfaceOrientation];
+        if (PublicUtils.isIPhone && UIInterfaceOrientationIsPortrait(orientation)) {
+            horizontalInset = [self appCollectionCellSize].width / 4.6;
+        } else
+#endif
+        {
+            // Ordinary iPhones return to their original full-width layout in landscape.
+            if (_appCollectionSafeAreaConstraints.count > 0) {
+                [NSLayoutConstraint deactivateConstraints:_appCollectionSafeAreaConstraints];
+                _appCollectionSafeAreaConstraints = nil;
+                self.collectionView.translatesAutoresizingMaskIntoConstraints = _appCollectionOriginalTranslatesAutoresizingMask;
+                self.collectionView.autoresizingMask = _appCollectionOriginalAutoresizingMask;
+                self.collectionView.frame = self.view.bounds;
+            }
+            // [self logAppCollectionLayout:@"skip-nonportrait"];
+            return;
+        }
+    }
+    // Removing the collection view on re-entry also removes its parent constraints.
+    // Reuse them while attached, and recreate them after the next mounting.
+    if (_appCollectionSafeAreaConstraints.count > 0 && _appCollectionSafeAreaConstraints.firstObject.active) {
+        if (_appCollectionSafeAreaConstraints[0].constant != horizontalInset) {
+            _appCollectionSafeAreaConstraints[0].constant = horizontalInset;
+        }
+        if (_appCollectionSafeAreaConstraints[1].constant != -horizontalInset) {
+            _appCollectionSafeAreaConstraints[1].constant = -horizontalInset;
+        }
+        // [self logAppCollectionLayout:@"constraints-updated"];
+        return;
+    }
+    if (_appCollectionSafeAreaConstraints.count == 0) {
+        _appCollectionOriginalAutoresizingMask = self.collectionView.autoresizingMask;
+        _appCollectionOriginalTranslatesAutoresizingMask = self.collectionView.translatesAutoresizingMaskIntoConstraints;
+    }
+    [NSLayoutConstraint deactivateConstraints:_appCollectionSafeAreaConstraints ?: @[]];
+    self.collectionView.translatesAutoresizingMaskIntoConstraints = NO;
+    _appCollectionSafeAreaConstraints = @[
+        [self.collectionView.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:horizontalInset],
+        [self.collectionView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-horizontalInset],
+        [self.collectionView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.collectionView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ];
+    [NSLayoutConstraint activateConstraints:_appCollectionSafeAreaConstraints];
+    // [self logAppCollectionLayout:@"constraints-created"];
+}
+
+/*
+- (void)logAppCollectionLayout:(NSString *)phase {
+#if DEBUG && !TARGET_OS_TV
+    // On by default for this investigation. Disable with launch arguments:
+    // -VLAppCollectionLayoutDiagnostics NO
+    NSNumber *enabled = [NSUserDefaults.standardUserDefaults objectForKey:@"VLAppCollectionLayoutDiagnostics"];
+    if (enabled != nil && !enabled.boolValue) { return; }
+    UIWindow *window = self.viewIfLoaded.window;
+    UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
+    UIInterfaceOrientation legacyOrientation = UIInterfaceOrientationUnknown;
+    if (@available(iOS 13.0, *)) {
+        legacyOrientation = window.windowScene.interfaceOrientation;
+        orientation = legacyOrientation;
+    }
+    if (@available(iOS 26.0, *)) {
+        orientation = window.windowScene.effectiveGeometry.interfaceOrientation;
+    }
+    NSUInteger activeConstraints = 0;
+    for (NSLayoutConstraint *constraint in _appCollectionSafeAreaConstraints) {
+        if (constraint.active) { activeConstraints++; }
+    }
+    UICollectionViewCell *visibleCell = self.collectionView.visibleCells.firstObject;
+    NSString *state = [NSString stringWithFormat:
+        @"iOS=%@ main=%d phone=%d fold=%d entered=%d hidden=%d orientation=%ld legacy=%ld "
+         "view=%@ parent=%@ sameView=%d window=%@ viewBounds=%@ safe=%@ "
+         "collectionFrame=%@ collectionBounds=%@ insets=%@ adjustedInsets=%@ "
+         "constraints=%lu/%lu left=%.3f right=%.3f translates=%d ambiguous=%d "
+         "apps=%lu expectedCardWidth=%.3f visibleCellFrame=%@",
+        UIDevice.currentDevice.systemVersion, NSThread.isMainThread, PublicUtils.isIPhone,
+        PublicUtils.isFoldableIPhone, _enteredAppView, self.collectionView.hidden,
+        (long)orientation, (long)legacyOrientation,
+        NSStringFromClass(self.view.class), NSStringFromClass(self.collectionView.superview.class),
+        self.collectionView == self.view, NSStringFromCGRect(window.bounds),
+        NSStringFromCGRect(self.view.bounds), NSStringFromCGRect(self.view.safeAreaLayoutGuide.layoutFrame),
+        NSStringFromCGRect(self.collectionView.frame), NSStringFromCGRect(self.collectionView.bounds),
+        NSStringFromUIEdgeInsets(self.collectionView.contentInset),
+        NSStringFromUIEdgeInsets(self.collectionView.adjustedContentInset),
+        (unsigned long)activeConstraints, (unsigned long)_appCollectionSafeAreaConstraints.count,
+        _appCollectionSafeAreaConstraints.firstObject.constant,
+        _appCollectionSafeAreaConstraints.count > 1 ? _appCollectionSafeAreaConstraints[1].constant : 0,
+        self.collectionView.translatesAutoresizingMaskIntoConstraints, self.collectionView.hasAmbiguousLayout,
+        (unsigned long)self.sortedAppList.count, [self appCollectionCellSize].width,
+        NSStringFromCGRect(visibleCell.frame)];
+    if ([_appCollectionLayoutDiagnosticStates[phase] isEqualToString:state]) { return; }
+    if (_appCollectionLayoutDiagnosticStates == nil) {
+        _appCollectionLayoutDiagnosticStates = [NSMutableDictionary dictionary];
+    }
+    _appCollectionLayoutDiagnosticStates[phase] = state;
+    NSLog(@"[AppCollectionLayout] %@ %@", phase, state);
+#endif
+}
+ */
+
+- (void)refreshAppCollectionLayout {
+    /*
+    if (!PublicUtils.isIPhone || self.collectionView.superview != self.view) {
+        [self logAppCollectionLayout:@"refresh-skipped"];
+        return;
+    } */
+    [self constrainIPhoneAppViewToSafeArea];
+    [self adjustScrollViewForSafeArea:self.collectionView];
+    // Resolve the collection's new bounds before preparing its cell positions.
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    [self.collectionView.collectionViewLayout invalidateLayout];
+    [self.collectionView layoutIfNeeded];
+    // [self logAppCollectionLayout:@"refresh-completed"];
 }
 
 // Adjust the subviews for the safe area on the iPhone X.
@@ -1537,6 +1970,7 @@ static NSMutableSet* hostList;
 }
 
 - (BOOL)needPopupAboutView {
+    if(PublicUtils.isTVOS) return false;
     // NSString *key = @"appHasLaunchedBefore";
     NSString *key = @"needPopupAboutView20260215";
     BOOL keyExists = [[NSUserDefaults standardUserDefaults] boolForKey:key];
@@ -1552,8 +1986,8 @@ static NSMutableSet* hostList;
 
 - (bool)isIPhonePortrait{
     bool isIPhone = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone);
-    CGFloat screenHeightInPoints = CGRectGetHeight([[UIScreen mainScreen] bounds]);
-    CGFloat screenWidthInPoints = CGRectGetWidth([[UIScreen mainScreen] bounds]);
+    CGFloat screenHeightInPoints = CGRectGetHeight([[PublicUtils screenForView:self.viewIfLoaded] bounds]);
+    CGFloat screenWidthInPoints = CGRectGetWidth([[PublicUtils screenForView:self.viewIfLoaded] bounds]);
     bool isPortrait = screenHeightInPoints > screenWidthInPoints;
     return isIPhone && isPortrait;
    // return isPortrait;
@@ -1593,6 +2027,7 @@ static NSMutableSet* hostList;
     button.titleLabel.font = [UIFont systemFontOfSize:liquidGlassEnabled ? 16 : 16 weight:UIFontWeightMedium];
     // 文字颜色设置为 tintColor 控制
     if(liquidGlassEnabled) {
+        button.contentEdgeInsets = UIEdgeInsetsMake(0, 0, 0, 10);
         button.titleEdgeInsets = UIEdgeInsetsMake(0, 0, 0.9, 0);
     }
     button.tintColor = liquidGlassEnabled ? ThemeManager.appPrimaryColor : UIColor.whiteColor;
@@ -1600,9 +2035,9 @@ static NSMutableSet* hostList;
     // button.tintColor = UIColor.whiteColor;
     // [button setTitleColor:button.tintColor forState:UIControlStateNormal];
 
-    // 设置按下时的 tintColor（变灰或淡）
-    UIColor *highlightColor = ThemeManager.textColorGray;
-    [button setTitleColor:highlightColor forState:UIControlStateHighlighted];
+    // Keep navigation-button text at its theme color while pressed or behind a modal.
+    button.tintAdjustmentMode = UIViewTintAdjustmentModeNormal;
+    [button setTitleColor:button.tintColor forState:UIControlStateHighlighted];
     button.adjustsImageWhenHighlighted = YES; // 图标自动变淡
 
     // 手动设定大小（如图中大约宽118高40）
@@ -1613,7 +2048,9 @@ static NSMutableSet* hostList;
 
     // 创建 UIBarButtonItem
     UIBarButtonItem *barItem = [[UIBarButtonItem alloc] initWithCustomView:button];
-    if (@available(iOS 26.0, *)) barItem.sharesBackground = true;
+#if !TARGET_OS_TV
+    if (@available(iOS 26.0, *)) barItem.sharesBackground = false;
+#endif
     return barItem;
 }
 
@@ -1624,11 +2061,13 @@ static NSMutableSet* hostList;
     button.backgroundColor = [UIColor clearColor]; // #0A85FF
     // button.layer.cornerRadius = buttonHeight/2;
     button.clipsToBounds = YES;
-
+    
     // 设置图标（SF Symbol）
     if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:
-                                             PublicUtils.liquidGlassEnabled ? buttonHeight*0.73 : buttonHeight*0.85
+        CGFloat symbolSize = PublicUtils.isTVOS
+        ? buttonHeight*0.95
+        : (PublicUtils.liquidGlassEnabled ? buttonHeight*0.73 : buttonHeight*0.85);
+        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:symbolSize
                                             weight:UIImageSymbolWeightRegular];
         UIImage *image = [UIImage systemImageNamed:@"questionmark.circle" withConfiguration:config];
         [button setImage:image forState:UIControlStateNormal];
@@ -1650,8 +2089,11 @@ static NSMutableSet* hostList;
 
     // 创建 UIBarButtonItem
     UIBarButtonItem *barItem = [[UIBarButtonItem alloc] initWithCustomView:button];
+    if(PublicUtils.isTVOS) barItem.style = UIBarButtonItemStyleBordered;
 
-    if (@available(iOS 26.0, *)) barItem.sharesBackground = true;
+#if !TARGET_OS_TV
+    if (@available(iOS 26.0, *)) barItem.sharesBackground = false;
+#endif
 
     return barItem;
 }
@@ -1667,6 +2109,14 @@ static NSMutableSet* hostList;
 }
 
 - (void)applyNavBarAppearance{
+#if TARGET_OS_TV
+    UINavigationBar *navigationBar = self.navigationController.navigationBar;
+    UIColor *backgroundColor = ThemeManager.hostViewBackgroundColor;
+    navigationBar.backgroundColor = backgroundColor;
+    navigationBar.barTintColor = backgroundColor;
+    navigationBar.translucent = NO;
+    navigationBar.shadowImage = [UIImage new];
+#else
     if (@available(iOS 13.0, *)) {
         self.navigationController.navigationBar.standardAppearance.backgroundColor = [UIColor clearColor]; // old ios depend on this, do not remove
         self.navigationController.navigationBar.standardAppearance = navBarAppearanceStandard;
@@ -1677,35 +2127,50 @@ static NSMutableSet* hostList;
         self.navigationController.navigationBar.barTintColor = [UIColor clearColor]; // ios 14 depend on this, do not remove
         self.navigationController.navigationBar.barTintColor = ThemeManager.hostViewBackgroundColor; // ios 14 depend on this, do not remove
     }
+#endif
+}
+
+- (void)hostSettingsButtonTapped {
+    if (![self isInAppView] || !_selectedHost || self.presentedViewController) return;
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        [HostSettingsSwiftUI presentForHost:_selectedHost address:_selectedHost.activeAddress from:self afterMenu:nil];
+    }
 }
 
 - (void)applyThemeToNavigationButton:(UIBarButtonItem *)barButtonItem {
     if (!barButtonItem) return;
 
-    barButtonItem.tintColor = ThemeManager.appPrimaryColor;
-
-    if (@available(iOS 13.0, *)) {
-        UIUserInterfaceStyle style = ThemeManager.overrideUserInterfaceStyle;
-        UIView *customView = barButtonItem.customView;
-        customView.overrideUserInterfaceStyle = style;
-
-        if ([customView isKindOfClass:UIButton.class]) {
-            UIButton *button = (UIButton *)customView;
-            button.tintColor = ThemeManager.appPrimaryColor;
-            [button setTitleColor:button.tintColor forState:UIControlStateNormal];
-            [button setTitleColor:ThemeManager.textColorGray forState:UIControlStateHighlighted];
-        }
+    UIColor *foregroundColor = ThemeManager.appPrimaryColor;
+    UIView *customView = barButtonItem.customView;
+    if (barButtonItem == _addHostButton) {
+        foregroundColor = PublicUtils.liquidGlassEnabled ? ThemeManager.appPrimaryColor : UIColor.whiteColor;
+        customView.backgroundColor = PublicUtils.liquidGlassEnabled ? UIColor.clearColor : ThemeManager.appPrimaryColor;
+    }
+    barButtonItem.tintColor = foregroundColor;
+    // Preserve existing font attributes (for example, the USB button's custom font).
+    for (NSNumber *stateValue in @[@(UIControlStateNormal), @(UIControlStateHighlighted)]) {
+        UIControlState state = stateValue.unsignedIntegerValue;
+        NSMutableDictionary *attributes = [[barButtonItem titleTextAttributesForState:state] mutableCopy];
+        if (!attributes) attributes = [NSMutableDictionary dictionary];
+        attributes[NSForegroundColorAttributeName] = foregroundColor;
+        [barButtonItem setTitleTextAttributes:attributes forState:state];
     }
 
-    if (barButtonItem == _addHostButton && [barButtonItem.customView isKindOfClass:UIButton.class]) {
-        UIButton *button = (UIButton *)barButtonItem.customView;
-        button.backgroundColor = PublicUtils.liquidGlassEnabled ? UIColor.clearColor : ThemeManager.appPrimaryColor;
-        button.tintColor = PublicUtils.liquidGlassEnabled ? ThemeManager.appPrimaryColor : UIColor.whiteColor;
-        [button setTitleColor:button.tintColor forState:UIControlStateNormal];
+    if (@available(iOS 13.0, *)) {
+        customView.overrideUserInterfaceStyle = ThemeManager.overrideUserInterfaceStyle;
+    }
+    customView.tintAdjustmentMode = UIViewTintAdjustmentModeNormal;
+    if ([customView isKindOfClass:UIButton.class]) {
+        UIButton *button = (UIButton *)customView;
+        button.tintColor = foregroundColor;
+        button.titleLabel.tintAdjustmentMode = UIViewTintAdjustmentModeNormal;
+        [button setTitleColor:foregroundColor forState:UIControlStateNormal];
+        [button setTitleColor:foregroundColor forState:UIControlStateHighlighted];
     }
 }
 
 - (void)applyThemeToNavigationControls {
+    self.navigationController.navigationBar.tintAdjustmentMode = UIViewTintAdjustmentModeNormal;
     if (@available(iOS 13.0, *)) {
         UIUserInterfaceStyle style = ThemeManager.overrideUserInterfaceStyle;
         self.overrideUserInterfaceStyle = style;
@@ -1724,16 +2189,26 @@ static NSMutableSet* hostList;
     if (_addHostButton) [barButtonItems addObject:_addHostButton];
     if (_helpButton) [barButtonItems addObject:_helpButton];
     if (_upButton) [barButtonItems addObject:_upButton];
+    if (_hostSettingsButton) [barButtonItems addObject:_hostSettingsButton];
 
     for (UIBarButtonItem *barButtonItem in barButtonItems) {
         [self applyThemeToNavigationButton:barButtonItem];
+#if !TARGET_OS_TV
         if (@available(iOS 26.0, *)) {
-            barButtonItem.sharesBackground = barButtonItem == _addHostButton || barButtonItem == _helpButton;
+            // barButtonItem.sharesBackground = barButtonItem == _addHostButton || barButtonItem == _helpButton;
         }
+#endif
     }
 }
 
 - (void)setupNavBar{
+#if TARGET_OS_TV
+    self.navigationController.navigationBar.barTintColor = ThemeManager.hostViewBackgroundColor;
+    self.navigationController.navigationBar.titleTextAttributes = @{
+        NSForegroundColorAttributeName: ThemeManager.textColor
+    };
+    self.navigationController.navigationBar.shadowImage = [UIImage new];
+#else
     if (@available(iOS 13.0, *)) {
         UINavigationBarAppearance* appearance = [[UINavigationBarAppearance alloc] init];
         [appearance configureWithOpaqueBackground];
@@ -1747,8 +2222,21 @@ static NSMutableSet* hostList;
         appearance.backgroundImage = nil;
         navBarAppearanceStandard = appearance;
     }
+#endif
     [self applyNavBarAppearance];
 
+    if (!_settingsButton) {
+        _settingsButton = [[UIBarButtonItem alloc] initWithTitle:[LocalizationHelper localizedStringForKey:@"Settings"]
+                                                           style:UIBarButtonItemStylePlain
+                                                          target:nil
+                                                          action:nil];
+    }
+    if (!_profilesButton) {
+        _profilesButton = [[UIBarButtonItem alloc] initWithTitle:[LocalizationHelper localizedStringForKey:@"Game Profile"]
+                                                           style:UIBarButtonItemStylePlain
+                                                          target:nil
+                                                          action:nil];
+    }
     self->_addHostButton = [self createAddHostButton];
     self->_helpButton = [self createHelpButton];
     if (PublicUtils.liquidGlassEnabled) {
@@ -1761,7 +2249,7 @@ static NSMutableSet* hostList;
 
 
 
-    self.navigationItem.rightBarButtonItems = @[_helpButton, _addHostButton]; // 顺序：右边靠右的是第一个
+    [self setHostRightBarButtonItems:[self hostPageRightBarButtonItems]];
 
     // Set the side bar button action. When it's tapped, it'll show the sidebar.
 
@@ -1769,10 +2257,13 @@ static NSMutableSet* hostList;
     [_settingsButton setAction:@selector(revealToggle:)];
     if (@available(iOS 13.0, *)) {
         [_settingsButton setTitle:nil];
-        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:PublicUtils.liquidGlassEnabled ? 18 : 23 weight:UIImageSymbolWeightMedium ];
+        CGFloat symbolSize = PublicUtils.isTVOS ? 34 : (PublicUtils.liquidGlassEnabled ? 18 : 23);
+        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:symbolSize weight:PublicUtils.isTVOS ? UIImageSymbolWeightRegular : UIImageSymbolWeightMedium ];
         UIImage *image = [[UIImage systemImageNamed:@"sidebar.left" withConfiguration:config] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         [_settingsButton setImage:image];
-        _settingsButton.imageInsets = PublicUtils.liquidGlassEnabled ? UIEdgeInsetsMake(0, 0, 0, 0.55) : UIEdgeInsetsMake(10, 10, 0, 0);
+        _settingsButton.imageInsets = PublicUtils.liquidGlassEnabled
+        ? UIEdgeInsetsMake(0, 0, 0, 0.55)
+        : (PublicUtils.tvOS26Aavailable ? UIEdgeInsetsMake(10, 10, 0, 0) : UIEdgeInsetsMake(0, 0, 0, 0));
         if(PublicUtils.liquidGlassEnabled){
             // if(@available(iOS 26.0, *)) _settingsButton.hidesSharedBackground = YES;
             _settingsButton.tintColor = ThemeManager.appPrimaryColor;
@@ -1780,7 +2271,7 @@ static NSMutableSet* hostList;
     } else {
         [_settingsButton setTitle:[LocalizationHelper localizedStringForKey:@"Settings"]];
     }
-
+    
     [_profilesButton setTarget:self];
     [_profilesButton setAction:@selector(profilesButtonTapped)];
     if (@available(iOS 13.0, *)) {
@@ -1802,18 +2293,39 @@ static NSMutableSet* hostList;
             [_profilesButton setImage:image];
             _profilesButton.imageInsets = UIEdgeInsetsMake(-1.5, 0, -1.5, 0);
             _profilesButton.tintColor = ThemeManager.appPrimaryColor;
+            _profilesButtonUsesCompactSymbol = NO;
+            [self updateLegacyCompactProfilesNavigationIcon];
         }
         
     } else {
         [_profilesButton setTitle:[LocalizationHelper localizedStringForKey:@"Game Profile"]];
     }
     
+    if (!_hostSettingsButton) {
+        _hostSettingsButton = [[UIBarButtonItem alloc] initWithTitle:[LocalizationHelper localizedStringForKey:@"Host Settings"]
+                                                            style:UIBarButtonItemStylePlain
+                                                           target:self
+                                                           action:@selector(hostSettingsButtonTapped)];
+    }
+    _hostSettingsButton.accessibilityLabel = [LocalizationHelper localizedStringForKey:@"Host Settings"];
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:PublicUtils.liquidGlassEnabled ? 18 : 21
+                                                                                             weight:UIImageSymbolWeightRegular];
+        _hostSettingsButton.title = nil;
+        _hostSettingsButton.image = [[UIImage systemImageNamed:@"gear" withConfiguration:config] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        _hostSettingsButton.imageInsets = PublicUtils.liquidGlassEnabled ? UIEdgeInsetsMake(0, 0, 0.5, 0.8) : UIEdgeInsetsMake(10, 10, 0, 0);
+        _hostSettingsButton.tintColor = ThemeManager.appPrimaryColor;
+    }
+
+#if !TARGET_OS_TV
     if (@available(iOS 26.0, *)) {
         _settingsButton.sharesBackground = false;
         _profilesButton.sharesBackground = false;
-        _addHostButton.sharesBackground = true;
-        _helpButton.sharesBackground = true;
+        _addHostButton.sharesBackground = false;
+        _helpButton.sharesBackground = false;
+        _hostSettingsButton.sharesBackground = false;
      }
+#endif
 
     
     
@@ -1823,7 +2335,8 @@ static NSMutableSet* hostList;
     
     if (@available(iOS 13.0, *)) {
         [_upButton setTitle:@""];
-        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:PublicUtils.liquidGlassEnabled ? 16 : 21.5 weight:UIImageSymbolWeightMedium];
+        CGFloat symbolSize = PublicUtils.isTVOS ? 27.5 : (PublicUtils.liquidGlassEnabled ? 16 : 21.5);
+        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:symbolSize weight:UIImageSymbolWeightMedium];
         UIImage *image = [[UIImage systemImageNamed:PublicUtils.liquidGlassEnabled ? @"macwindow.on.rectangle" : @"tv" withConfiguration:config] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         [_upButton setImage:image];
         _upButton.imageInsets = PublicUtils.liquidGlassEnabled ? UIEdgeInsetsMake(0, 0, 0, 1) : UIEdgeInsetsMake(25, 20, 0, 15);
@@ -1841,6 +2354,12 @@ static NSMutableSet* hostList;
     self.hostCollectionVC.view.backgroundColor = ThemeManager.hostViewBackgroundColor;
     self.collectionView.backgroundColor = ThemeManager.hostViewBackgroundColor;
 
+#if TARGET_OS_TV
+    self.navigationController.navigationBar.barTintColor = ThemeManager.hostViewBackgroundColor;
+    self.navigationController.navigationBar.titleTextAttributes = @{
+        NSForegroundColorAttributeName: ThemeManager.textColor
+    };
+#else
     if (@available(iOS 13.0, *)) {
         UINavigationBarAppearance* appearance = navBarAppearanceStandard;
         appearance.backgroundColor = ThemeManager.hostViewBackgroundColor;
@@ -1850,6 +2369,7 @@ static NSMutableSet* hostList;
         appearance.titleTextAttributes = titleTextAttributes;
         navBarAppearanceStandard = appearance;
     }
+#endif
     
     _settingsButton.tintColor = ThemeManager.appPrimaryColor;
     _profilesButton.tintColor = ThemeManager.appPrimaryColor;
@@ -1867,6 +2387,36 @@ static NSMutableSet* hostList;
     if (@available(iOS 13.0, *)) [GamepadNavigationIllustrationHud updateCurrentTheme];
 
     [self.hostCollectionVC updateTheme];
+    [self updateAppCollectionTheme];
+}
+
+- (void)updateAppCollectionTheme {
+    for (UICollectionViewCell *cell in self.collectionView.visibleCells) {
+        for (UIView *view in cell.subviews) {
+            if ([view isKindOfClass:[UIAppView class]]) {
+                [(UIAppView *)view updateTheme];
+            }
+        }
+    }
+}
+
+- (void)updateLegacyCompactProfilesNavigationIcon {
+    if (PublicUtils.iOS18Available || !_profilesButton) return;
+    BOOL compact = [PublicUtils isCompactNavigationBar:self.navigationController.navigationBar];
+    if (_profilesButtonUsesCompactSymbol == compact) return;
+    _profilesButtonUsesCompactSymbol = compact;
+
+    UIImage *image;
+    if (compact) {
+        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
+            configurationWithPointSize:18 weight:UIImageSymbolWeightRegular];
+        image = [UIImage systemImageNamed:@"gamecontroller.fill" withConfiguration:config];
+        _profilesButton.imageInsets = UIEdgeInsetsZero;
+    } else {
+        image = [UIImage imageNamed:@"gamecontroller.circle.regular"];
+        _profilesButton.imageInsets = UIEdgeInsetsMake(-1.5, 0, -1.5, 0);
+    }
+    _profilesButton.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
 // Called when the system's theme (light/dark mode) changes
@@ -1883,96 +2433,35 @@ static NSMutableSet* hostList;
     }
 }
 
-- (void)changeDefaultSettings{
-    if(![GenericUtils needUpdateDefaultSettings]) return;
-    DataManager* dataMan = [[DataManager alloc] init];
-    Settings* settings = [dataMan retrieveSettings];
-    
-    settings.preferredCodec = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? CODEC_PREF_HEVC : CODEC_PREF_H264;
-    
-    switch ([UIDevice currentDevice].userInterfaceIdiom) {
-        case UIUserInterfaceIdiomPhone:
-            settings.sdrPerformanceWorkaround = true;
-            settings.framePacingMode = @(FramePacingModeQueue);
-            settings.asyncFrameDequeue = false;
-            settings.touchMoveEventInterval = @(0);
-            break;
-        case UIUserInterfaceIdiomPad:
-        default:
-            settings.sdrPerformanceWorkaround = true;
-            settings.framePacingMode = @(FramePacingModeQueue);
-            if([UIScreen mainScreen].maximumFramesPerSecond > 110) settings.asyncFrameDequeue = false;
-            if([UIScreen mainScreen].maximumFramesPerSecond < 65) settings.asyncFrameDequeue = false;
-            break;
-    }
-    
-    if([UIScreen mainScreen].maximumFramesPerSecond > 110) settings.framerate = @(120);
-    if([UIScreen mainScreen].maximumFramesPerSecond < 65) settings.framerate = @(60);
-
-    // if([UIScreen mainScreen].maximumFramesPerSecond < 65) settings.touchMoveEventInterval = @(60);
-    settings.onscreenControls = @(OnScreenControlsLevelCustom);
-    settings.pencilTickIntervalUs = @(1750);
-    settings.pencilTipOffsetX = @(0);
-    settings.pencilTipOffsetY = @(0);
-    settings.oscLayoutToolFingers = @(99);
-    settings.keyboardToggleFingers = @(99);
-
-    [dataMan saveData];
-}
-
-- (void)updatePartialSettings{
-    if(![GenericUtils needUpdatePartialSettings]) return;
-    DataManager* dataMan = [[DataManager alloc] init];
-    Settings* settings = [dataMan retrieveSettings];
-    settings.touchMoveEventInterval = @(0);
-    settings.localMousePointerMode = @(0);
-    
-    settings.controllerMouseStick = @(ControllerElementRightStick);
-    settings.controllerMouseLeftButton = @(ControllerElementDpadRight);
-    settings.controllerMouseRightButton = @(ControllerElementDpadUp);
-    settings.controllerMouseExpo = @(1.8);
-    settings.controllerMousePointerVelocity = @(15.0);
-
-    if (@available(iOS 14.0, tvOS 14.0, *)) nil;
-    else settings.appTheme = @(UIUserInterfaceStyleDark);
-    [dataMan saveData];
-}
-
 - (void)viewDidLoad{
     [super viewDidLoad];
+#if !TARGET_OS_TV
+    [USBStreamTunnel startDiscovery];
+#endif
     
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* tempSettings = [dataMan getSettings];
     [ThemeManager setUserInterfaceStyle:tempSettings.appTheme.intValue];
     
-#if !TARGET_OS_TV
     self.settingsExpandedInStreamView = false; // init this flag
     self.revealViewController.isStreaming = false; //init this flag for rvlVC
     self.revealViewController.mainFrameIsInHostView = true;
     
-    [self setupNavBar];
-    
-    // Set the gesture
-    [self.view addGestureRecognizer:self.revealViewController.panGestureRecognizer];
-    
-    // Get callbacks associated with the viewController
     [self.revealViewController setDelegate:self];
     
     // Disable bounce-back on reveal VC otherwise the settings will snap closed
     // if the user drags all the way off the screen opposite the settings pane.
     self.revealViewController.bounceBackOnOverdraw = NO;
-#else
-    // The settings button will direct the user into the Settings app on tvOS
-    [_settingsButton setTarget:self];
-    [_settingsButton setAction:@selector(openTvSettings:)];
     
+    [self setupNavBar];
+    
+#if !TARGET_OS_TV
+    // Set the gesture
+    [self.view addGestureRecognizer:self.revealViewController.panGestureRecognizer];
+#else
     // Restore focus on the selected app on view controller pop navigation
     self.restoresFocusAfterTransition = NO;
     self.collectionView.remembersLastFocusedIndexPath = YES;
-    
-    _menuRecognizer = [[UITapGestureRecognizer alloc] init];
-    [_menuRecognizer addTarget:self action: @selector(switchToHostView)];
-    _menuRecognizer.allowedPressTypes = [[NSArray alloc] initWithObjects:[NSNumber numberWithLong:UIPressTypeMenu], nil];
     
     self.navigationController.navigationBar.titleTextAttributes = [NSDictionary dictionaryWithObject:[UIColor whiteColor] forKey:NSForegroundColorAttributeName];
 #endif
@@ -1996,6 +2485,10 @@ static NSMutableSet* hostList;
     }
     
     _boxArtCache = [[NSCache alloc] init];
+    _boxArtCache.totalCostLimit = 32 * 1024 * 1024;
+    _boxArtQueue = [[NSOperationQueue alloc] init];
+    _boxArtQueue.maxConcurrentOperationCount = 2;
+    _boxArtQueue.qualityOfService = NSQualityOfServiceUtility;
 
 
     self.collectionView.delaysContentTouches = NO;
@@ -2014,6 +2507,9 @@ static NSMutableSet* hostList;
     [self retrieveSavedHosts];
 
     _discMan = [[DiscoveryManager alloc] initWithHosts:[hostList allObjects] andCallback:self];
+#if !TARGET_OS_TV
+    [[EasyTierNetworkManager shared] attachDiscovery:_discMan];
+#endif
 
 
     //if([SettingsViewController isLandscapeNow] != _streamConfig.width > _streamConfig.height)
@@ -2030,17 +2526,19 @@ static NSMutableSet* hostList;
     [self.view addGestureRecognizer:longPress];
 
 
+    #if !TARGET_OS_TV
     UIStoryboard *storyboard = [UIStoryboard storyboardWithName:PublicUtils.isIPhone?@"iPhone":@"iPad" bundle:nil];
     SettingsViewController *viewController = [storyboard instantiateViewControllerWithIdentifier:@"settingsViewController"];
     // 强制加载视图
     __unused UIView *view = viewController.view;
+    #endif
     
     snapshot = nil;
     
     _controllerConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         Log(LOG_I, @"Controller connected!");
         GCController* controller = note.object;
-        if(controller){
+        if (controller.extendedGamepad != nil) {
             if (@available(iOS 14.0, tvOS 14.0, *)) {
                 for (GCControllerElement* element in controller.physicalInputProfile.allElements) {
                     element.preferredSystemGestureState = GCSystemGestureStateDisabled;
@@ -2058,8 +2556,6 @@ static NSMutableSet* hostList;
     
     [self prewarmSoftKeyboard];
         
-    [self changeDefaultSettings];
-    [self updatePartialSettings];
     
     [IAPManager.shared fetchProducts];
     [GenericUtils handleAddOnProductPurchaseIntentFor:AddOnProductPencilProPack];
@@ -2088,6 +2584,7 @@ static NSMutableSet* hostList;
 }
 
 - (void)prewarmSoftKeyboard {
+    if(PublicUtils.isTVOS) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         UITextField *tf = [[UITextField alloc] initWithFrame:CGRectZero];
         tf.hidden = YES;
@@ -2100,22 +2597,22 @@ static NSMutableSet* hostList;
 
 -(void)viewDidLayoutSubviews{
     [super viewDidLayoutSubviews];
+    [self constrainIPhoneAppViewToSafeArea];
+    // [self logAppCollectionLayout:@"parent-layout-completed"];
+    [self updateLegacyCompactProfilesNavigationIcon];
     [self updateHosts];
     // if (@available(iOS 13.0, *)) [GamepadNavigationIllustrationHud showInKeyWindow];
 }
 
-// this will also be called back when device orientation changes
-//- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
-//    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-//    
-//    double delayInSeconds = 0.7;
-//    // Convert the delay into a dispatch_time_t value
-//    dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayInSeconds * NSEC_PER_SEC));
-//    // Perform some task after the delay
-//    dispatch_after(delayTime, dispatch_get_main_queue(), ^{// Code to execute after the delay
-//        [self updateResolutionAccordingly];
-//    });
-//}
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    if (!PublicUtils.isIPhone || PublicUtils.isFoldableIPhone) { return; }
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [self refreshAppCollectionLayout];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [self refreshAppCollectionLayout];
+    }];
+}
 
 -(void) fillResolutionTable:(CMVideoDimensions *)resolutionTable externalDisplayMode:(NSInteger)externalDisplayMode{
     UIWindow *window = self.view.window;
@@ -2255,11 +2752,19 @@ static NSMutableSet* hostList;
 -(void)handleReturnToForeground
 {
     _background = NO;
+    [self applyThemeToNavigationControls];
     
     [self beginForegroundRefresh];
     
     // Check for a pending shortcut action when returning to foreground
     [self handlePendingShortcutAction];
+}
+
+- (void)handleAboutViewDismissal:(NSNotification *)notification
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self applyThemeToNavigationControls];
+    });
 }
 
 -(void)handleEnterBackground
@@ -2272,6 +2777,12 @@ static NSMutableSet* hostList;
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:NO];
+#if !TARGET_OS_TV
+    // StreamManager and Connection retain their own protection through cleanup.
+    [[EasyTierNetworkManager shared] endCriticalActivity:_etStreamPreparation];
+    _etStreamPreparation = nil;
+#endif
+    [self refreshAppCollectionLayout];
 
     _viewJustAppeared = true;
 
@@ -2282,13 +2793,20 @@ static NSMutableSet* hostList;
     [self attachWaterMark];
     if (@available(iOS 13.0, *)) [GamepadNavigationIllustrationHud showInKeyWindow];
 
-#if !TARGET_OS_TV
+// #if !TARGET_OS_TV
     
     [[self revealViewController] setPrimaryViewController:self];
     self.revealViewController.isStreaming = false; // tell the revealViewController streaming is finished
+    [self.hostCollectionVC refreshVisibleHostCards];
+    if (@available(iOS 13.0, *)) {
+        if (ControllerNavigator.uiNavigationDelegate == self ||
+            ControllerNavigator.uiNavigationDelegate == self.hostCollectionVC) {
+            [ControllerNavigator restoreUINavigationHighlight];
+        }
+    }
     //[self.settingsButton setEnabled:![self isIPhonePortrait]]; //make sure settings button is disabled in iphone portrait mode.
-    //recordedScreenWidth = CGRectGetWidth([[UIScreen mainScreen] bounds]); // Get the screen's bounds (in points), update recorded screen width
-#endif
+    //recordedScreenWidth = CGRectGetWidth([[PublicUtils screenForView:self.viewIfLoaded] bounds]); // Get the screen's bounds (in points), update recorded screen width
+// #endif
     
     [self.navigationController setNavigationBarHidden:NO animated:NO];
     
@@ -2309,6 +2827,16 @@ static NSMutableSet* hostList;
                                              selector: @selector(handleEnterBackground)
                                                  name: UIApplicationWillResignActiveNotification
                                                object: nil];
+#if !TARGET_OS_TV
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(usbTunnelOffersDidChange:)
+                                               name:[USBStreamTunnel offersDidChangeNotification] object:nil];
+    [self refreshUSBHostView];
+#endif
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAboutViewDismissal:)
+                                                 name:@"AboutViewDidDismissNotification"
+                                               object:nil];
     //[self simulateSettingsButtonPress]; //force reload resolution table in the setting
     //[self simulateSettingsButtonPress];
     [self updateResolutionAccordingly];
@@ -2324,6 +2852,7 @@ static NSMutableSet* hostList;
         ControllerNavigator.localRadialMenuButton = (ControllerElement)settings.localRadialMenuButton.intValue;
         ControllerNavigator.customPositionForLocalRadialMenuButton = (ControllerElementPosition)settings.customLocalRadialMenuButtonPosition.intValue;
         ControllerNavigator.customPositionForStreamingRadialMenuButton = (ControllerElementPosition)settings.customStreamingRadialMenuButtonPosition.intValue;
+        ControllerNavigator.enableStreamingControllerNavigation = settings.enableStreamingControllerNavigation;
         ControllerNavigator.streamingRadialMenuButton = (ControllerElement)settings.streamingRadialMenuButton.intValue;
         ControllerNavigator.streamingRadialMenuDelay = (NSTimeInterval)settings.streamingRadialMenuDelay.floatValue;
         ControllerNavigator.controllerMouseStick = (ControllerElement)settings.controllerMouseStick.intValue;
@@ -2331,12 +2860,24 @@ static NSMutableSet* hostList;
         ControllerNavigator.controllerMouseRightButton = (ControllerElement)settings.controllerMouseRightButton.intValue;
         ControllerNavigator.controllerMouseExpo = settings.controllerMouseExpo.floatValue;
         if(ControllerNavigator.enabled) [ControllerNavigator start];
-
     }
+    
+    [self.deeplinkCoordinator mainFrameDidAppear];
+    
+#if !TARGET_OS_TV
+    if(!self.presentedViewController) {
+        [GenericUtils handleBarrelRollRedminderIn:self];
+    }
+#else
+    [ControllerUtil handleGameControllerRequiredTipIn:self delay:1];
+#endif
 }
 
 - (void)viewWillDisappear:(BOOL)animated{
     [super viewWillDisappear:animated];
+    [self.settingsViewController dismissSettingsTip];
+    [_discoveryTitleAnimator pause];
+    [_deeplinkCoordinator viewWillLeave];
     [_foregroundHostUpdateTimer invalidate];
     _foregroundHostUpdateTimer = nil;
 }
@@ -2344,10 +2885,21 @@ static NSMutableSet* hostList;
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:NO];
+#if !TARGET_OS_TV
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:[EasyTierNetworkManager changedNotification] object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(easyTierDiscoveryProgressChanged:)
+        name:[EasyTierNetworkManager changedNotification] object:nil];
+#endif
+    [self updateTitle];
+    [_discoveryTitleAnimator resume];
+
+    // StreamFrameViewController hides the navigation bar. Restore it before
+    // rebuilding the collection views so their first layout uses final safe-area geometry.
+    [self.navigationController setNavigationBarHidden:NO animated:NO];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(updateTheme)
-                                                 name:ThemeManager.ThemeDidChangeNotification
+                                             name:ThemeManager.ThemeDidChangeNotification
                                                object:nil];
 
     /* this makes background color works*/
@@ -2371,6 +2923,7 @@ static NSMutableSet* hostList;
     // for that which would normally fire beginForegroundRefresh.
     
     [self.view addSubview:self.collectionView];
+    [self constrainIPhoneAppViewToSafeArea];
     [self initHostCollection];
     if(!_enteredAppView) [self switchToHostView];
     else if (@available(iOS 13.0, *)) [ControllerNavigator setUINavigationDelegate:self];
@@ -2403,6 +2956,7 @@ static NSMutableSet* hostList;
         
         // Initialize the non-persistent host state
         for (TemporaryHost* host in hostList) {
+            Log(LOG_I, @"[HostIdentity][saved] hostName=%@ uuid=%@", host.name, host.uuid);
             if (host.activeAddress == nil) {
                 host.activeAddress = host.localAddress;
             }
@@ -2419,6 +2973,82 @@ static NSMutableSet* hostList;
     }
 }
 
+- (void) hostCardContentsDidChange:(TemporaryHost*)host {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isStreaming]) {
+            [self.hostCollectionVC refreshHostCardForHost:host];
+        }
+    });
+}
+
+// Preserve the active tip when USB discovery or a page change rebuilds the button list.
+- (void)setHostRightBarButtonItems:(NSArray<UIBarButtonItem *> *)items {
+    UIBarButtonItem *tip = self.settingsViewController.hostTipButton;
+    self.navigationItem.rightBarButtonItems = tip ? [items arrayByAddingObject:tip] : items;
+}
+
+- (NSArray<UIBarButtonItem *> *)hostPageRightBarButtonItems {
+#if TARGET_OS_TV
+    return @[];
+#else
+    NSMutableArray<UIBarButtonItem *> *items = [VLBarButtonItems(_helpButton, _addHostButton) mutableCopy];
+    if (![self needsUSBTip] &&
+        [USBStreamTunnel detectedHosts].count == 0) return items;
+    if (!_usbHostsButton) {
+        _usbHostsButton = [[UIBarButtonItem alloc] initWithTitle:@"USB" style:UIBarButtonItemStylePlain
+                                                        target:self action:@selector(showDetectedUSBHosts)];
+        _usbHostsButton.accessibilityLabel = @"USB";
+    }
+    BOOL liquidGlassEnabled = PublicUtils.liquidGlassEnabled;
+    _usbHostsButton.title = liquidGlassEnabled ? @"USB" : @"USB ";
+    NSDictionary<NSAttributedStringKey, id> *titleAttributes = nil;
+    if (!liquidGlassEnabled) {
+        CGFloat pointSize = [UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize;
+        titleAttributes = @{ NSFontAttributeName: [UIFont systemFontOfSize:pointSize+1 weight:UIFontWeightMedium] };
+    }
+    [_usbHostsButton setTitleTextAttributes:titleAttributes forState:UIControlStateNormal];
+    [self applyThemeToNavigationButton:_usbHostsButton];
+    return [items arrayByAddingObject:_usbHostsButton];
+#endif
+}
+
+#if !TARGET_OS_TV
+- (void)usbTunnelOffersDidChange:(NSNotification *)notification {
+    [self refreshUSBHostView];
+}
+
+- (void)refreshUSBHostView {
+    if (![self needsUSBTip]) [self dismissUSBTip];
+    if ([self isStreaming]) return;
+
+    if (_enteredAppView && _selectedHost.usesUSBStreamTunnel &&
+        ![USBStreamTunnel isActiveForSessionID:_selectedHost.usbTunnelSessionID]) {
+        [self switchToHostView];
+        [self hideLoadingFrame:nil];
+    } else if (!_enteredAppView) {
+        [self setHostRightBarButtonItems:[self hostPageRightBarButtonItems]];
+    }
+}
+
+- (void)showDetectedUSBHosts {
+    NSString *hostID = [[[USBStreamTunnel detectedHosts] allKeys] sortedArrayUsingSelector:@selector(compare:)].firstObject;
+    if (!hostID) {
+        __weak typeof(self) weakSelf = self;
+        [self showUSBTipWithDismissal:^{ [weakSelf refreshUSBHostView]; }];
+        return;
+    }
+
+    [self dismissUSBTip];
+    [USBStreamTunnel activateHostID:hostID completion:^(TemporaryHost *host) {
+        if (!host) {
+            [self refreshUSBHostView];
+            return;
+        }
+        [self pairButtonTappedForHost:host];
+    }];
+}
+#endif
+
 - (void) updateAllHosts:(NSArray *)hosts {
     // We must copy the array here because it could be modified
     // before our main thread dispatch happens.
@@ -2426,6 +3056,7 @@ static NSMutableSet* hostList;
     dispatch_async(dispatch_get_main_queue(), ^{
         Log(LOG_D, @"New host list:");
         for (TemporaryHost* host in hostsCopy) {
+            Log(LOG_I, @"[HostIdentity][list] hostName=%@ uuid=%@", host.name, host.uuid);
             Log(LOG_D, @"Host: \n{\n\t name:%@ \n\t address:%@ \n\t localAddress:%@ \n\t externalAddress:%@ \n\t ipv6Address:%@ \n\t uuid:%@ \n\t mac:%@ \n\t pairState:%d \n\t online:%d \n\t activeAddress:%@ \n}", host.name, host.address, host.localAddress, host.externalAddress, host.ipv6Address, host.uuid, host.mac, host.pairState, host.state, host.activeAddress);
         }
         @synchronized(hostList) {
@@ -2472,9 +3103,11 @@ static NSMutableSet* hostList;
 
             // Start jobs to decode the box art in advance
             for (TemporaryApp* app in comp.appList) {
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                    [self updateBoxArtCacheForApp:app];
-                });
+                [_boxArtQueue addOperationWithBlock:^{
+                    @autoreleasepool {
+                        [self updateBoxArtCacheForApp:app];
+                    }
+                }];
             }
         }
     }
@@ -2489,47 +3122,13 @@ static NSMutableSet* hostList;
     [_discMan resetDiscoveryState];
 }
 
-+ (UIImage*) loadBoxArtForCaching:(TemporaryApp*)app {
-    UIImage* boxArt;
-    
-    NSData* imageData = [NSData dataWithContentsOfFile:[AppAssetManager boxArtPathForApp:app]];
-    if (imageData == nil) {
-        // No box art on disk
-        return nil;
-    }
-    
-    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)imageData, NULL);
-    CGImageRef cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil);
-    
-    size_t width = CGImageGetWidth(cgImage);
-    size_t height = CGImageGetHeight(cgImage);
-    
-    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-    CGContextRef imageContext =  CGBitmapContextCreate(NULL, width, height, 8, width * 4, colorSpace,
-                                                       kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(colorSpace);
-
-    CGContextDrawImage(imageContext, CGRectMake(0, 0, width, height), cgImage);
-    
-    CGImageRef outputImage = CGBitmapContextCreateImage(imageContext);
-
-    boxArt = [UIImage imageWithCGImage:outputImage];
-    
-    CGImageRelease(outputImage);
-    CGContextRelease(imageContext);
-    
-    CGImageRelease(cgImage);
-    CFRelease(source);
-    
-    return boxArt;
-}
-
 - (void) updateBoxArtCacheForApp:(TemporaryApp*)app {
     if ([_boxArtCache objectForKey:app] == nil) {
-        UIImage* image = [MainFrameViewController loadBoxArtForCaching:app];
+        UIImage* image = [AppAssetManager loadBoxArtForApp:app];
         if (image != nil) {
             // Add the image to our cache if it was present
-            [_boxArtCache setObject:image forKey:app];
+            [_boxArtCache setObject:image forKey:app
+                               cost:CGImageGetBytesPerRow(image.CGImage) * CGImageGetHeight(image.CGImage)];
         }
     }
 }
@@ -2554,6 +3153,16 @@ static NSMutableSet* hostList;
     }
 
     [self.collectionView reloadData];
+    [self refreshAppCollectionLayout];
+    [self refreshAppNavigationHighlight];
+}
+
+- (void)refreshAppNavigationHighlight {
+    if (@available(iOS 13.0, *)) {
+        if (ControllerNavigator.uiNavigationDelegate == self) {
+            [ControllerNavigator restoreUINavigationHighlight];
+        }
+    }
 }
 
 - (bool)isInAppView{
@@ -2597,21 +3206,27 @@ static NSMutableSet* hostList;
     return cell;
 }
 
+- (void)collectionView:(UICollectionView*)collectionView willDisplayCell:(UICollectionViewCell*)cell forItemAtIndexPath:(NSIndexPath*)indexPath {
+    if (@available(iOS 13.0, *)) {
+        [self applyAppNavigationHighlightToCell:cell atIndexPath:indexPath];
+    }
+}
+
+- (CGSize)appCollectionCellSize {
+    CGSize cellSize;
+    UIScreen* referenceScreen = PublicUtils.isFoldableRAMCached ? UIScreen.screens.firstObject : [PublicUtils screenForView:self.viewIfLoaded];
+    CGRect referenceBounds = [referenceScreen bounds];
+    if(PublicUtils.isFoldableRAMCached || PublicUtils.isIPhone) cellSize.height = 0.365*MIN(referenceBounds.size.height,referenceBounds.size.width);
+    else cellSize.height = 0.272*MIN(referenceBounds.size.height,referenceBounds.size.width);
+    CGSize defaultSize = UIAppView.defaultSize;
+    cellSize.width = cellSize.height * defaultSize.width / defaultSize.height;
+    return cellSize;
+}
+
 - (CGSize)collectionView:(UICollectionView *)collectionView
                   layout:(UICollectionViewLayout *)collectionViewLayout
   sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
-    CGSize cellSize;
-    if(PublicUtils.isIPhone) cellSize.height = 0.365*MIN(CGRectGetHeight([[UIScreen mainScreen] bounds]),CGRectGetWidth([[UIScreen mainScreen] bounds]));
-    else cellSize.height = 0.272*MIN(CGRectGetHeight([[UIScreen mainScreen] bounds]),CGRectGetWidth([[UIScreen mainScreen] bounds]));
-    TemporaryApp* app = self.sortedAppList[indexPath.row];
-    UIAppView* appView = [[UIAppView alloc] initWithApp:app cache:_boxArtCache andCallback:self];
-
-    cellSize.width = cellSize.height * (appView
-                                        .bounds.size.width/appView
-                                        .bounds.size.height);
-    // cardSize.width =
-    
-    return cellSize;
+    return [self appCollectionCellSize];
 }
 
 - (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView {
@@ -2655,8 +3270,8 @@ static NSMutableSet* hostList;
 - (void)handleMenuResize:(UILongPressGestureRecognizer *)gesture {
     CGPoint locationInView = [gesture locationInView:self.view];
     CGPoint locationInSuperView = [gesture locationInView:self.revealViewController.view];
-    CGFloat screenHeight = [UIScreen mainScreen].bounds.size.height;
-    CGFloat screenWidth = [UIScreen mainScreen].bounds.size.width;
+    CGFloat screenHeight = [PublicUtils screenForView:self.viewIfLoaded].bounds.size.height;
+    CGFloat screenWidth = [PublicUtils screenForView:self.viewIfLoaded].bounds.size.width;
 
     menuSeparator = [self findMenuSeparator];
     if(menuSeparator.hidden || menuSeparator == nil) return;
@@ -2665,7 +3280,7 @@ static NSMutableSet* hostList;
         if(locationInView.x < 30) {
             snapshot = [[UIView alloc] init];
             snapshot.backgroundColor = [UIColor systemBlueColor];
-            screenHeight = [UIScreen mainScreen].bounds.size.height;
+            screenHeight = [PublicUtils screenForView:self.viewIfLoaded].bounds.size.height;
             snapshot.frame = CGRectMake(locationInSuperView.x,0, 2, screenHeight);
             [self.revealViewController.view addSubview:snapshot];
         }
@@ -2683,7 +3298,16 @@ static NSMutableSet* hostList;
         [snapshot removeFromSuperview];
         snapshot = nil;
         self.revealViewController.rearViewRevealWidth = limitedWidth;
+        [self.revealViewController.view setNeedsLayout];
+        [self.revealViewController.view layoutIfNeeded];
         [self.revealViewController setupNavigationBar];
+        [self.revealViewController.view setNeedsLayout];
+        [self.revealViewController.view layoutIfNeeded];
+        if (@available(iOS 14.0, *)) {
+            if (self.settingsViewController.usesSwiftUISettings) {
+                [self.settingsViewController refreshSwiftUISettingsGeometry];
+            }
+        }
         if(self.revealViewController.isStreaming) [self.revealViewController buttonsInStreaming];
         else [self.revealViewController buttonsNotInStreaming];
         DataManager* dataMan = [[DataManager alloc] init];
@@ -2692,11 +3316,7 @@ static NSMutableSet* hostList;
         [dataMan saveData];
 
 
-        double delayInSeconds = 0.02;
-        dispatch_time_t popTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayInSeconds * NSEC_PER_SEC));
-        dispatch_after(popTime, dispatch_get_main_queue(), ^{
-            [self.settingsViewController hideDynamicLabelsWhenOverlapped:self.settingsViewController.parentStack];
-        });
+
     }
 }
 
@@ -2753,7 +3373,13 @@ static NSMutableSet* hostList;
 
 #if TARGET_OS_TV
 - (BOOL)canBecomeFocused {
-    return YES;
+    return NO;
+}
+
+- (BOOL)shouldUpdateFocusInContext:(UIFocusUpdateContext *)context {
+    NSLog(@"shouldUpdateFocusInContext .........");
+    return context.nextFocusedItem == nil ||
+        [NSStringFromClass([context.nextFocusedItem class]) containsString:@"VoidLinkFocusSinkView"];
 }
 #endif
 
@@ -2770,8 +3396,10 @@ static NSMutableSet* hostList;
 
 - (CGSize)getHostCardSize{
     CGSize cardSize;
-    if(PublicUtils.isIPhone) cardSize.height = 0.37*MIN(CGRectGetHeight([[UIScreen mainScreen] bounds]),CGRectGetWidth([[UIScreen mainScreen] bounds]));
-    else cardSize.height = 0.25*MIN(CGRectGetHeight([[UIScreen mainScreen] bounds]),CGRectGetWidth([[UIScreen mainScreen] bounds]));
+    UIScreen* referenceScreen = PublicUtils.isFoldableRAMCached ? UIScreen.screens.firstObject : [PublicUtils screenForView:self.viewIfLoaded];
+    CGRect referenceBounds = [referenceScreen bounds];
+    if(PublicUtils.isFoldableRAMCached || PublicUtils.isIPhone) cardSize.height = 0.37*MIN(referenceBounds.size.width, referenceBounds.size.height);
+    else cardSize.height = 0.25*MIN(referenceBounds.size.width, referenceBounds.size.height);
     TemporaryHost* dummyHost = [[TemporaryHost alloc] init];
     HostCardView* dummyCard = [[HostCardView alloc] initWithHost:dummyHost];
     cardSize.width = cardSize.height * (dummyCard.size.width/dummyCard.size.height);
@@ -2782,20 +3410,26 @@ static NSMutableSet* hostList;
 - (void)initHostCollection{
     // 初始化 HostCollectionViewController
     self.hostCollectionVC = [[HostCollectionViewController alloc] init];
+    self.hostCollectionVC.deeplinkCoordinator = self.deeplinkCoordinator;
     self.hostCollectionVC.cellSize = [self getHostCardSize];
     self.hostCollectionVC.interItemMinimumSpacing = 25;
-    self.hostCollectionVC.minimumLineSpacing = 25;
+    self.hostCollectionVC.minimumLineSpacing = PublicUtils.isTVOS ? 49 : 25;
     // 添加为子控制器
     [self addChildViewController:self.hostCollectionVC];
     
     if(self.hostCollectionVC.view.superview == nil){
         [self.view addSubview:self.hostCollectionVC.view];
         CGFloat leftPadding = PublicUtils.isIPhone ? 30 : 0;
+        CGFloat rightPadding = 0;
+        if(PublicUtils.isFoldableIPhone) {
+            leftPadding = 15;
+            rightPadding = -15;
+        }
         self.hostCollectionVC.view.translatesAutoresizingMaskIntoConstraints = NO;
         [NSLayoutConstraint activateConstraints:@[
             [self.hostCollectionVC.view.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:0],
             [self.hostCollectionVC.view.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:leftPadding],
-            [self.hostCollectionVC.view.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:0],
+            [self.hostCollectionVC.view.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:rightPadding],
         ]];
     }
     
@@ -2871,9 +3505,16 @@ static NSMutableSet* hostList;
 
 - (void)controllerNavigatorDidSelectGameProfiles {
     dispatch_async(dispatch_get_main_queue(), ^{
+#if TARGET_OS_TV
+        if(!self.gameProfileSelectorVC) [self openGameProfileSeletorWithAnimated:true];
+        else [self.gameProfileSelectorVC dismissViewControllerAnimated:true completion:^{
+            self.gameProfileSelectorVC = nil;
+        }];
+#else
         if(!self.gameProfileSelectorVC && !self.settingsViewController.layoutOnScreenControlsVC) [self openGameProfileSeletorWithAnimated:true];
         else if (self.gameProfileSelectorVC) [self.gameProfileSelectorVC.profileSelectorViewController dismissViewControllerAnimated:true completion:^{}];
         else if (self.settingsViewController.layoutOnScreenControlsVC) [self.settingsViewController.layoutOnScreenControlsVC.profileSelectorViewController dismissViewControllerAnimated:true completion:^{}];
+#endif
     });
 }
 
@@ -2882,6 +3523,13 @@ static NSMutableSet* hostList;
 }
 
 - (void)controllerNavigatorDidSelectExit {
+}
+
+- (void)dealloc {
+#if !TARGET_OS_TV
+    [[EasyTierNetworkManager shared] endCriticalActivity:_etStreamPreparation];
+    [[EasyTierNetworkManager shared] endCriticalActivity:_etPairPreparation];
+#endif
 }
 
 @end

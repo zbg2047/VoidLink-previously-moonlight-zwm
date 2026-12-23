@@ -10,7 +10,10 @@
 #import "CryptoManager.h"
 #import "HttpManager.h"
 #import "Utils.h"
-#import "DataManager.h"
+#import "AppDelegate.h"
+#import "TemporaryHost.h"
+#import "TemporaryApp.h"
+#import "VoidLink-Swift.h"
 #import "DiscoveryWorker.h"
 #import "ServerInfoResponse.h"
 #import "IdManager.h"
@@ -141,8 +144,7 @@
     if ([serverInfoResponse isStatusOk]) {
         host = [[TemporaryHost alloc] init];
         host.activeAddress = host.address = hostAddress;
-        if(!host.activeAddressPool) host.activeAddressPool = [[NSMutableSet alloc] init];
-        if(host.activeAddress) [host.activeAddressPool addObject:host.activeAddress];
+        [host rememberAddress:hostAddress];
         host.state = StateOnline;
         [serverInfoResponse populateHost:host];
         
@@ -222,6 +224,9 @@
     
     Log(LOG_I, @"Starting discovery");
     shouldDiscover = YES;
+#if !TARGET_OS_TV
+    [[EasyTierNetworkManager shared] setDiscoveryActive:YES];
+#endif
     [_mdnsMan searchForHosts];
     
     @synchronized (_hostQueue) {
@@ -240,12 +245,18 @@
     
     Log(LOG_I, @"Stopping discovery");
     shouldDiscover = NO;
+#if !TARGET_OS_TV
+    [[EasyTierNetworkManager shared] setDiscoveryActive:NO];
+#endif
     [_mdnsMan stopSearching];
     [_opQueue cancelAllOperations];
 }
 
 - (void) stopDiscoveryBlocking {
     Log(LOG_I, @"Stopping discovery and waiting for workers to stop");
+#if !TARGET_OS_TV
+    [[EasyTierNetworkManager shared] setDiscoveryActive:NO];
+#endif
     
     if (shouldDiscover) {
         shouldDiscover = NO;
@@ -266,40 +277,94 @@
         return NO;
     }
     
+#if !TARGET_OS_TV
+    if (host.state == StateOnline && host.activeAddress.length && !host.usesUSBStreamTunnel &&
+        ![[EasyTierNetworkManager shared] isEasyTierAddress:host.activeAddress]) {
+        [[EasyTierNetworkManager shared] setPhysicalOnline:YES forHostUUID:host.uuid];
+    }
+#endif
     TemporaryHost *existingHost = [self getHostInDiscovery:host.uuid];
     if (existingHost != nil) {
-        // NB: Our logic here depends on the fact that we never propagate
-        // the entire TemporaryHost to existingHost. In particular, when mDNS
-        // discovers a PC and we poll it, we will do so over HTTP which will
-        // not have accurate pair state. The fields explicitly copied below
-        // are accurate though.
+        @synchronized (existingHost) {
+            // NB: Our logic here depends on the fact that we never propagate
+            // the entire TemporaryHost to existingHost. In particular, when mDNS
+            // discovers a PC and we poll it, we will do so over HTTP which will
+            // not have accurate pair state. The fields explicitly copied below
+            // are accurate though.
         
-        // Update address of existing host
-        if (host.address != nil) {
-            existingHost.address = host.address;
+            // An ET HTTP probe carries remote network metadata, not a replacement
+            // for already known and usable physical endpoints or pairing identity.
+#if !TARGET_OS_TV
+            BOOL incomingET = [[EasyTierNetworkManager shared] isEasyTierAddress:host.activeAddress];
+            if (incomingET && ![[[EasyTierNetworkManager shared] discoveryProbeGate] shouldProbeHostUUID:host.uuid]) return NO;
+#else
+            BOOL incomingET = NO;
+#endif
+            if (host.virtualIP.length > 0) existingHost.virtualIP = host.virtualIP;
+            if (host.address != nil && (!incomingET || existingHost.address.length == 0)) existingHost.address = host.address;
+            if (host.localAddress != nil && (!incomingET || existingHost.localAddress.length == 0)) existingHost.localAddress = host.localAddress;
+            if (host.ipv6Address != nil && (!incomingET || existingHost.ipv6Address.length == 0)) existingHost.ipv6Address = host.ipv6Address;
+            if (host.externalAddress != nil && (!incomingET || existingHost.externalAddress.length == 0)) existingHost.externalAddress = host.externalAddress;
+#if !TARGET_OS_TV
+            BOOL keepPhysical = incomingET && [[[EasyTierNetworkManager shared] discoveryProbeGate] isPhysicalOnlineForHostUUID:existingHost.uuid] && existingHost.activeAddress.length &&
+                ![[EasyTierNetworkManager shared] isEasyTierAddress:existingHost.activeAddress];
+            if (!keepPhysical) existingHost.activeAddress = host.activeAddress;
+#else
+            existingHost.activeAddress = host.activeAddress;
+#endif
+            BOOL foundationIdentityChanged = existingHost.isFs != host.isFs;
+            existingHost.isFs = host.isFs;
+            [existingHost rememberAddress:host.activeAddress];
+            if (existingHost.state != host.state || foundationIdentityChanged) {
+                existingHost.state = host.state;
+                [_callback hostCardContentsDidChange:existingHost];
+            }
+            return NO; // returning a "NO" here means Updating addresses of existing host
         }
-        if (host.localAddress != nil) {
-            existingHost.localAddress = host.localAddress;
-        }
-        if (host.ipv6Address != nil) {
-            existingHost.ipv6Address = host.ipv6Address;
-        }
-        if (host.externalAddress != nil) {
-            existingHost.externalAddress = host.externalAddress;
-        }
-        existingHost.activeAddress = host.activeAddress;
-        if(host.activeAddress) [existingHost.activeAddressPool addObject:host.activeAddress];
-        existingHost.state = host.state;
-        return NO; // returning a "NO" here means Updating addresses of existing host
     }
     else {
         @synchronized (_hostQueue) {
-            [_hostQueue addObject:host];
-            if (shouldDiscover) {
-                [_opQueue addOperation:[self createWorkerForHost:host]];
+            // Physical and ET discovery may finish concurrently for a new UUID.
+            // Recheck while inserting so the host is never added twice.
+            if (![self getHostInDiscovery:host.uuid]) {
+                [_hostQueue addObject:host];
+                if (shouldDiscover) [_opQueue addOperation:[self createWorkerForHost:host]];
+                return YES;
             }
         }
-        return YES;
+        return [self addHostToDiscovery:host];
+    }
+}
+
+- (void) ingestEasyTierHost:(TemporaryHost *)host {
+    // Keep validated ET metadata even when physical discovery owns the route.
+    // This never changes online state, activeAddress or the selected transport.
+    TemporaryHost *knownHost = [self getHostInDiscovery:host.uuid];
+    if (knownHost && host.virtualIP.length > 0) {
+        BOOL changed = NO;
+        @synchronized (knownHost) {
+            changed = ![knownHost.virtualIP isEqualToString:host.virtualIP];
+            knownHost.virtualIP = host.virtualIP;
+        }
+        if (changed) [[[DataManager alloc] init] updateHost:knownHost];
+    }
+    // The coordinator already validated Sunshine metadata and attached the ET
+    // endpoint to its UUID. Reuse the same merge, worker and UI callbacks.
+#if !TARGET_OS_TV
+    if (![[[EasyTierNetworkManager shared] discoveryProbeGate] shouldProbeHostUUID:host.uuid]) return;
+#endif
+    BOOL added = [self addHostToDiscovery:host];
+    TemporaryHost *merged = [self getHostInDiscovery:host.uuid];
+    if (merged) {
+#if !TARGET_OS_TV
+        NSLog(@"[ETDiscovery] event=SELECTED_ROUTE name=%@ uuid=%@ transport=%@ address=%@",
+            merged.name, merged.uuid, [[EasyTierNetworkManager shared] isEasyTierAddress:merged.activeAddress] ? @"easytier" : @"physical", merged.activeAddress);
+#endif
+        [[[DataManager alloc] init] updateHost:merged];
+        [_callback hostCardContentsDidChange:merged];
+    }
+    if (added) {
+        @synchronized (_hostQueue) { [_callback updateAllHosts:[_hostQueue copy]]; }
     }
 }
 
@@ -317,6 +382,9 @@
 }
 
 - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
+#if !TARGET_OS_TV
+    [[EasyTierNetworkManager shared] setDiscoveryPaused:YES forHostUUID:host.uuid];
+#endif
     @synchronized (_hostQueue) {
         // Stop any worker for the host
         for (DiscoveryWorker* worker in [_opQueue operations]) {
@@ -331,6 +399,9 @@
 }
 
 - (void) resumeDiscoveryForHost:(TemporaryHost *)host {
+#if !TARGET_OS_TV
+    [[EasyTierNetworkManager shared] setDiscoveryPaused:NO forHostUUID:host.uuid];
+#endif
     @synchronized (_hostQueue) {
         // Remove it from the paused hosts list
         [_pausedHosts removeObject:host];
@@ -347,7 +418,7 @@
     // Discover the hosts before adding to eliminate duplicates
     Log(LOG_D, @"Found host through MDNS: %@:", host.name);
     // Since this is on a background thread, we do not need to use the opQueue
-    DiscoveryWorker* worker = (DiscoveryWorker*)[self createWorkerForHost:host];
+    DiscoveryWorker* worker = [[DiscoveryWorker alloc] initWithHost:host uniqueId:_uniqueId onHostChanged:nil];
     [worker discoverHost];
     if ([self addHostToDiscovery:host]) {
         Log(LOG_I, @"Found new host through MDNS: %@:", host.name);
@@ -362,7 +433,7 @@
 - (TemporaryHost*) getHostInDiscovery:(NSString*)uuidString {
     @synchronized (_hostQueue) {
         for (TemporaryHost* discoveredHost in _hostQueue) {
-            if (discoveredHost.uuid.length > 0 && [discoveredHost.uuid isEqualToString:uuidString]) {
+            if (discoveredHost.uuid.length > 0 && [discoveredHost.uuid caseInsensitiveCompare:uuidString] == NSOrderedSame) {
                 return discoveredHost;
             }
         }
@@ -371,8 +442,10 @@
 }
 
 - (NSOperation*) createWorkerForHost:(TemporaryHost*)host {
-    DiscoveryWorker* worker = [[DiscoveryWorker alloc] initWithHost:host uniqueId:_uniqueId];
-    return worker;
+    __weak id<DiscoveryCallback> callback = _callback;
+    return [[DiscoveryWorker alloc] initWithHost:host uniqueId:_uniqueId onHostChanged:^(TemporaryHost* changedHost) {
+        [callback hostCardContentsDidChange:changedHost];
+    }];
 }
 
 @end

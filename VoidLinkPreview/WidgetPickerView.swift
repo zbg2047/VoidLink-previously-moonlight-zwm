@@ -10,6 +10,197 @@ import SwiftUI
 import UIKit
 import Combine
 
+// MARK: - Optional layout onboarding UI bridge
+
+@available(iOS 13.0, *)
+enum WidgetPickerOnboardingStage { case gamepadX, keyboardButtons, mousepad, pool, create, label, confirm, editCombination, editActions }
+
+@available(iOS 13.0, *)
+final class WidgetPickerOnboardingBridge: ObservableObject {
+    @Published var stage: WidgetPickerOnboardingStage? = .gamepadX
+    var onSelectionChanged: ((Set<String>) -> Void)?
+    var onSheetChanged: ((Bool) -> Void)?
+    var onClosed: (() -> Void)?
+    var onOpened: (() -> Void)?
+    var visibleTab: String?
+    private(set) var sheetVisible = false
+    private(set) var commands: Set<String> = []
+    private class Anchor { weak var view: UIView?; init(_ view: UIView) { self.view = view } }
+    private var anchors: [String: [Anchor]] = [:]
+
+    func register(_ view: UIView, for key: String) {
+        // SwiftUI can update outgoing and incoming key views in either order.
+        // Keep weak candidates so a detached old view cannot replace a live one.
+        var candidates = anchors[key] ?? []
+        candidates.removeAll { $0.view == nil || $0.view === view }
+        candidates.append(Anchor(view))
+        anchors[key] = candidates
+    }
+
+    func updateSelection(_ selection: Set<String>) {
+        let normalized = Set(selection.map { $0 == "QMAC" ? "Q" : $0 })
+        guard normalized != commands else { return }
+        commands = normalized
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.commands == normalized else { return }
+            self.onSelectionChanged?(normalized)
+        }
+    }
+
+    func updateSheet(_ visible: Bool) {
+        guard sheetVisible != visible else { return }
+        sheetVisible = visible
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sheetVisible == visible else { return }
+            self.onSheetChanged?(visible)
+        }
+    }
+
+    func allowsSelection(_ command: String) -> Bool {
+        let key = command == "QMAC" ? "Q" : command
+        guard let stage else { return true }
+        guard !commands.contains(key) else { return false }
+        switch stage {
+        case .gamepadX: return key == "OSCX"
+        case .keyboardButtons: return key == "Q" || key == "MLEFT"
+        case .mousepad: return key == "MOUSEPAD"
+        default: return false
+        }
+    }
+
+    func frames(in coordinateView: UIView) -> [CGRect] {
+        guard let stage else { return [] }
+        if stage == .gamepadX && visibleTab != "gamepad" { return [] }
+        if (stage == .keyboardButtons || stage == .mousepad) && visibleTab != "keyboard" { return [] }
+        guard sheetVisible == (stage == .label || stage == .confirm) else { return [] }
+        let keys: [String]
+        switch stage {
+        case .gamepadX: keys = ["command.OSCX"]
+        case .keyboardButtons: keys = ["command.Q", "command.MLEFT"]
+        case .mousepad: keys = ["command.MOUSEPAD"]
+        case .pool: keys = ["pool.tip", "pool.grid"]
+        case .create: keys = ["create"]
+        case .label: keys = ["label"]
+        case .confirm: keys = ["confirm"]
+        case .editCombination: keys = ["pool.panel", "picker.panel", "pool.actions", "reset"]
+        case .editActions: keys = ["create", "modify"]
+        }
+        let rects = keys.compactMap { key -> CGRect? in
+            for candidate in (anchors[key] ?? []).reversed() {
+                guard let view = candidate.view, view.window != nil,
+                      view.window === coordinateView.window, !view.isHidden, !view.bounds.isEmpty else { continue }
+                let rect = view.convert(view.bounds, to: coordinateView)
+                if rect.intersects(coordinateView.bounds) { return rect }
+            }
+            return nil
+        }
+        guard rects.count == keys.count else { return [] }
+        if stage == .editCombination {
+            let pool = rects[0], picker = rects[1], actions = rects[2], reset = rects[3]
+            let region: CGRect
+            if pool.maxX <= picker.minX + 1 || picker.maxX <= pool.minX + 1 {
+                let panels = pool.union(picker)
+                region = CGRect(x: panels.minX, y: panels.minY, width: panels.width,
+                                height: max(0, min(panels.maxY, actions.minY - 12) - panels.minY))
+            } else {
+                // In a vertical layout, keep the picker and Reset as disjoint holes.
+                region = picker
+            }
+            return region.isEmpty ? [] : [region, reset]
+        }
+        return stage == .pool || stage == .editActions
+            ? [rects.reduce(CGRect.null) { $0.union($1) }] : rects
+    }
+}
+
+@available(iOS 13.0, *)
+private struct WidgetPickerOnboardingEnvironmentKey: EnvironmentKey {
+    static let defaultValue: WidgetPickerOnboardingBridge? = nil
+}
+
+@available(iOS 13.0, *)
+extension EnvironmentValues {
+    var widgetPickerOnboardingBridge: WidgetPickerOnboardingBridge? {
+        get { self[WidgetPickerOnboardingEnvironmentKey.self] }
+        set { self[WidgetPickerOnboardingEnvironmentKey.self] = newValue }
+    }
+}
+
+@available(iOS 13.0, *)
+private struct WidgetPickerOnboardingAnchor: UIViewRepresentable {
+    let key: String
+    let bridge: WidgetPickerOnboardingBridge
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        bridge.register(view, for: key)
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) { bridge.register(view, for: key) }
+}
+
+@available(iOS 13.0, *)
+private struct WidgetPickerOnboardingAnchorModifier: ViewModifier {
+    @Environment(\.widgetPickerOnboardingBridge) var bridge
+    let key: String
+    @ViewBuilder func body(content: Content) -> some View {
+        if let bridge {
+            content.background(WidgetPickerOnboardingAnchor(key: key, bridge: bridge))
+        } else {
+            content
+        }
+    }
+}
+
+@available(iOS 13.0, *)
+extension View {
+    func widgetPickerOnboardingAnchor(_ key: String) -> some View {
+        modifier(WidgetPickerOnboardingAnchorModifier(key: key))
+    }
+}
+
+/// Optional widget configuration travels alongside the legacy command payload.
+/// Add independent typed fields here as more controls acquire configuration options.
+struct WidgetAdditionalPayload: Codable, Equatable {
+    static let payloadKey = "additionalPayload"
+    var gamingWidgetStyle: GamingWidgetStyle?
+
+    enum CodingKeys: String, CodingKey {
+        case gamingWidgetStyle = "gameingWidgetStyle"
+    }
+
+    init(gamingWidgetStyle: GamingWidgetStyle? = nil) {
+        self.gamingWidgetStyle = gamingWidgetStyle
+    }
+
+    init(dictionary: NSDictionary?) {
+        gamingWidgetStyle = (dictionary?["gameingWidgetStyle"] as? NSNumber)
+            .flatMap { GamingWidgetStyle(rawValue: $0.intValue) }
+    }
+
+    var dictionary: [String: Any] {
+        var result: [String: Any] = [:]
+        if let gamingWidgetStyle { result["gameingWidgetStyle"] = gamingWidgetStyle.rawValue }
+        return result
+    }
+}
+
+/// Shared by the pool grid and standard joystick illustration frames.
+@available(iOS 13.0, *)
+enum WidgetPoolBackgroundStyle {
+    static let cellFill = Color.white.opacity(0.16)
+    static var gradient: LinearGradient {
+        LinearGradient(
+            gradient: Gradient(colors: [
+                Color(red: 0.83, green: 0.90, blue: 0.93),
+                Color(red: 0.72, green: 0.82, blue: 0.86)
+            ]),
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+}
+
 @available(iOS 13.0, *)
 private extension View {
     @ViewBuilder
@@ -25,6 +216,7 @@ private extension View {
 @available(iOS 13.0, *)
 final class WidgetPickerPresentationState: ObservableObject {
     @Published var hasHostAppeared = false
+    @Published var isVerticalBarLeading = false
 }
 
 @available(iOS 13.0, *)
@@ -33,6 +225,7 @@ enum WidgetPickerTab: String, CaseIterable, Identifiable, Equatable {
     case keyboard = "Keyboard & Mouse"
     case functional = "Functional"
     case shortcuts = "Shortcuts"
+    case gamingWidgetStyle = "Joystick Style"
 
     var id: String { rawValue }
 
@@ -44,6 +237,8 @@ enum WidgetPickerTab: String, CaseIterable, Identifiable, Equatable {
             return "keyboard"
         case .functional:
             return "functional"
+        case .gamingWidgetStyle:
+            return "gamingWidgetStyle"
         case .shortcuts:
             return "shortcuts"
         }
@@ -57,6 +252,8 @@ enum WidgetPickerTab: String, CaseIterable, Identifiable, Equatable {
             return LocalizationHelper.localizedString(forKey: "Keyboard / Mouse")
         case .functional:
             return LocalizationHelper.localizedString(forKey: "Functional Widgets")
+        case .gamingWidgetStyle:
+            return LocalizationHelper.localizedString(forKey: "Joystick Style")
         case .shortcuts:
             return LocalizationHelper.localizedString(forKey: "ShortcutsTab")
         }
@@ -64,6 +261,8 @@ enum WidgetPickerTab: String, CaseIterable, Identifiable, Equatable {
 
     init?(identifier: String) {
         switch identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "gamingwidgetstyle", "gaming_widget_style":
+            self = .gamingWidgetStyle
         case "gamepad", "Gamepad":
             self = .gamepad
         case "keyboard", "keyboardmouse", "keyboard_mouse", "keyboard-mouse":
@@ -376,7 +575,7 @@ private struct InteractiveTextField: UIViewRepresentable {
 
 @available(iOS 13.0, *)
 private struct WidgetPickerMetrics {
-    let isPhone: Bool
+    let usePhoneLayout: Bool
     let outerPadding: CGFloat
     let panelSpacing: CGFloat
     let blurPadding: CGFloat
@@ -396,6 +595,7 @@ private struct WidgetPickerMetrics {
     let tabFontSize: CGFloat
     let tabHorizontalPadding: CGFloat
     let tabHeight: CGFloat
+    let closeButtonTrailingInset: CGFloat
     let pickerInsetKeyboard: CGFloat
     let pickerInsetGamepadHorizontal: CGFloat
     let pickerInsetGamepadVertical: CGFloat
@@ -411,42 +611,47 @@ private struct WidgetPickerMetrics {
     let rightPanelMinWidth: CGFloat
     let leftWidthRatio: CGFloat
 
-    static func make(for isPhone: Bool) -> WidgetPickerMetrics {
+    @MainActor
+    static func make(for usePhoneLayout: Bool, isVerticalBarLeading: Bool) -> WidgetPickerMetrics {
         WidgetPickerMetrics(
-            isPhone: isPhone,
-            outerPadding: isPhone ? 4 : 24,
-            panelSpacing: isPhone ? 6 : 22,
-            blurPadding: isPhone ? 4 : 18,
-            blurCornerRadius: isPhone ? 20 : 34,
-            panelPadding: isPhone ? 7 : 22,
-            panelCornerRadius: isPhone ? 18 : 30,
-            panelShadowRadius: isPhone ? 8 : 22,
-            panelShadowYOffset: isPhone ? 4 : 12,
-            sectionSpacing: isPhone ? 2.5 : 18,
-            pickerSectionSpacing: isPhone ? 3 : 13,
-            poolSectionSpacing: isPhone ? 9 : 24,
-            headerSpacing: isPhone ? 0.5 : 6,
-            titleFontSize: isPhone ? 11.5 : 28,
-            poolTitleFontSize: isPhone ? 11 : 20,
-            subtitleFontSize: isPhone ? 7 : 13,
-            tabSpacing: isPhone ? 4 : 10,
-            tabFontSize: isPhone ? 7.2 : 13,
-            tabHorizontalPadding: isPhone ? 5 : 16,
-            tabHeight: isPhone ? 16 : 38,
-            pickerInsetKeyboard: isPhone ? 1 : 16,
-            pickerInsetGamepadHorizontal: isPhone ? 10 : 24,
-            pickerInsetGamepadVertical: isPhone ? 10 : 24,
-            pickerInsetFunctional: isPhone ? 2 : 24,
-            pickerSurfaceCornerRadius: isPhone ? 14 : 28,
-            tipHeight: isPhone ? 36 : 68,
-            tipFontSize: isPhone ? 9.5 : 13,
-            chipHeight: isPhone ? 24 : 46,
-            chipFontSize: isPhone ? 9.5 : 14,
-            chipCornerRadius: isPhone ? 9 : 16,
-            poolGridSpacing: isPhone ? 3 : 10,
-            poolGridInset: isPhone ? 5 : 14,
-            rightPanelMinWidth: isPhone ? 180 : 280,
-            leftWidthRatio: isPhone ? 0.68 : 0.64
+            usePhoneLayout: usePhoneLayout,
+            outerPadding: usePhoneLayout ? 4 : 24,
+            panelSpacing: usePhoneLayout ? 6 : 22,
+            blurPadding: usePhoneLayout ? 4 : 18,
+            blurCornerRadius: usePhoneLayout ? 20 : 34,
+            panelPadding: usePhoneLayout ? 7 : 22,
+            panelCornerRadius: usePhoneLayout ? 18 : 30,
+            panelShadowRadius: usePhoneLayout ? 8 : 22,
+            panelShadowYOffset: usePhoneLayout ? 4 : 12,
+            sectionSpacing: usePhoneLayout ? 2.5 : 18,
+            pickerSectionSpacing: usePhoneLayout ? 3 : 13,
+            poolSectionSpacing: usePhoneLayout ? 9 : 24,
+            headerSpacing: usePhoneLayout ? 0.5 : 6,
+            titleFontSize: usePhoneLayout ? 11.5 : 28,
+            poolTitleFontSize: usePhoneLayout ? 11 : 20,
+            subtitleFontSize: usePhoneLayout ? 7 : 13,
+            tabSpacing: usePhoneLayout ? 4 : 10,
+            tabFontSize: usePhoneLayout ? 7.2 : 13,
+            tabHorizontalPadding: usePhoneLayout ? 5 : 16,
+            tabHeight: usePhoneLayout ? 16 : 38,
+            closeButtonTrailingInset: usePhoneLayout
+                && PublicUtils.isFoldableIPhone
+                && PublicUtils.hingeStatus == .closed
+                && isVerticalBarLeading ? 30 : 0,
+            pickerInsetKeyboard: usePhoneLayout ? 1 : 16,
+            pickerInsetGamepadHorizontal: usePhoneLayout ? 10 : 24,
+            pickerInsetGamepadVertical: usePhoneLayout ? (PublicUtils.isFoldableIPhone ? 52 : 10 ): 24,
+            pickerInsetFunctional: usePhoneLayout ? 2 : 24,
+            pickerSurfaceCornerRadius: usePhoneLayout ? 14 : 28,
+            tipHeight: usePhoneLayout ? 36 : 68,
+            tipFontSize: usePhoneLayout ? 9.5 : 13,
+            chipHeight: usePhoneLayout ? 24 : 46,
+            chipFontSize: usePhoneLayout ? 9.5 : 14,
+            chipCornerRadius: usePhoneLayout ? 9 : 16,
+            poolGridSpacing: usePhoneLayout ? 3 : 10,
+            poolGridInset: usePhoneLayout ? 5 : 14,
+            rightPanelMinWidth: usePhoneLayout ? 180 : 280,
+            leftWidthRatio: usePhoneLayout ? 0.68 : 0.64
         )
     }
 }
@@ -478,10 +683,12 @@ struct WidgetPickerView: View {
     private let shortcutPickerTipText: String?
     private let shortcutIdentifier: String?
     @ObservedObject private var presentationState: WidgetPickerPresentationState
-    var onWidgetCreated: (([String: String]) -> Void)? = nil
+    var onboardingBridge: WidgetPickerOnboardingBridge?
+    var onWidgetCreated: (([String: Any]) -> Void)? = nil
     var onCloseRequested: (() -> Void)? = nil
 
     @SwiftUI.State private var selectedTab: WidgetPickerTab
+    @SwiftUI.State private var selectedGamingWidgetStyle: GamingWidgetStyle?
     @SwiftUI.State private var selectedGamepadType: GamepadType = .xbox
     @SwiftUI.State private var selectedCmds: [String] = []
     @SwiftUI.State private var poolItems: [WidgetPoolItem] = []
@@ -500,10 +707,11 @@ struct WidgetPickerView: View {
     @SwiftUI.State private var widgetTriggerInterval: Double = 0
     @SwiftUI.State private var widgetShape: WidgetCreateShape = .round
     @SwiftUI.State private var widgetButtonLabel: String = ""
-    @SwiftUI.State private var lastCreatedWidgetPayload: [String: String]? = nil
+    @SwiftUI.State private var lastCreatedWidgetPayload: [String: Any]? = nil
     @SwiftUI.State private var pendingSubmissionAction: WidgetPickerSubmissionAction = .create
     @SwiftUI.State private var didApplyInitialConfiguration: Bool = false
     @SwiftUI.State private var selectionSyncToken: Int = 0
+    @SwiftUI.State private var showMacroInsertionMenu = false
     @SwiftUI.State private var showButtonMacroSheet = false
     @SwiftUI.State private var editingButtonMacroItemID: UUID? = nil
     @SwiftUI.State private var buttonMacroMode: WidgetButtonMacroMode = .holdUntilRelease
@@ -533,6 +741,7 @@ struct WidgetPickerView: View {
         initialCmdString: String? = nil,
         initialButtonLabel: String? = nil,
         initialShape: String? = nil,
+        initialAdditionalPayload: WidgetAdditionalPayload = WidgetAdditionalPayload(),
         availableTabs: [WidgetPickerTab] = WidgetPickerTab.allCases,
         preferredInitialTab: WidgetPickerTab? = nil,
         keyboardPickerMode: VirtualKeyboardMode = .picker,
@@ -541,10 +750,12 @@ struct WidgetPickerView: View {
         shortcutPickerTipText: String? = nil,
         shortcutIdentififier: String? = nil,
         presentationState: WidgetPickerPresentationState = WidgetPickerPresentationState(),
-        onWidgetCreated: (([String: String]) -> Void)? = nil,
+        onboardingBridge: WidgetPickerOnboardingBridge? = nil,
+        onWidgetCreated: (([String: Any]) -> Void)? = nil,
         onCloseRequested: (() -> Void)? = nil
     ) {
-        let normalizedTabs = availableTabs.isEmpty ? WidgetPickerTab.allCases : availableTabs
+        let baseTabs = availableTabs.filter { $0 != .gamingWidgetStyle }
+        let normalizedTabs = baseTabs.isEmpty ? WidgetPickerTab.allCases.filter { $0 != .gamingWidgetStyle } : baseTabs
         let resolvedInitialTab = preferredInitialTab.flatMap { normalizedTabs.contains($0) ? $0 : nil }
         self.isEditMode = isEditMode
         self.initialCmdString = initialCmdString
@@ -558,8 +769,10 @@ struct WidgetPickerView: View {
         self.shortcutPickerTipText = shortcutPickerTipText
         self.shortcutIdentifier = shortcutIdentififier
         self.presentationState = presentationState
+        self.onboardingBridge = onboardingBridge
         self.onWidgetCreated = onWidgetCreated
         self.onCloseRequested = onCloseRequested
+        _selectedGamingWidgetStyle = SwiftUI.State(initialValue: initialAdditionalPayload.gamingWidgetStyle)
         _selectedTab = SwiftUI.State(
             initialValue: isEditMode
                 ? (resolvedInitialTab ?? (normalizedTabs.contains(.keyboard) ? .keyboard : normalizedTabs[0]))
@@ -614,9 +827,39 @@ struct WidgetPickerView: View {
             forcedComboMode: nil
         ),
         FunctionalButtonOption(
+            localizationKey: "Respond to Host File Copy Requests",
+            cmd: "HOSTFILECOPY",
+            tip: "Toggle responses to host file copy requests for this session. Sending files is unaffected.".localized,
+            allowsKeyboardCombination: false,
+            allowsGamepadCombination: false,
+            allowsSkillCombo: false,
+            allowsShortcutCombo: false,
+            forcedComboMode: nil
+        ),
+        FunctionalButtonOption(
+            localizationKey: "Send Files",
+            cmd: "SENDFILES",
+            tip: "Choose files to send, then paste in the host's File Explorer to start transferring.".localized,
+            allowsKeyboardCombination: false,
+            allowsGamepadCombination: false,
+            allowsSkillCombo: false,
+            allowsShortcutCombo: false,
+            forcedComboMode: nil
+        ),
+        FunctionalButtonOption(
             localizationKey: "=Folder",
             cmd: "FOLDER",
             tip: LocalizationHelper.localizedString(forKey: "Collect other widgets or subfolders. Button-combo available."),
+            allowsKeyboardCombination: true,
+            allowsGamepadCombination: true,
+            allowsSkillCombo: true,
+            allowsShortcutCombo: true,
+            forcedComboMode: nil
+        ),
+        FunctionalButtonOption(
+            localizationKey: "=type2Folder",
+            cmd: "TYPE2FOLDER",
+            tip: LocalizationHelper.localizedString(forKey: "TYPE2FOLDER"),
             allowsKeyboardCombination: true,
             allowsGamepadCombination: true,
             allowsSkillCombo: true,
@@ -692,6 +935,16 @@ struct WidgetPickerView: View {
             allowsGamepadCombination: false,
             allowsSkillCombo: false,
             allowsShortcutCombo: false,
+            forcedComboMode: nil
+        ),
+        FunctionalButtonOption(
+            localizationKey: "=pushToTalk",
+            cmd: "PUSHTOTALK",
+            tip: LocalizationHelper.localizedString(forKey: "pushToTalkTip"),
+            allowsKeyboardCombination: true,
+            allowsGamepadCombination: true,
+            allowsSkillCombo: true,
+            allowsShortcutCombo: true,
             forcedComboMode: nil
         ),
         FunctionalButtonOption(
@@ -914,6 +1167,8 @@ struct WidgetPickerView: View {
             setTipMessage(LocalizationHelper.localizedString(forKey: "Sprint key set. Select a walk key (optional, you can skip and create)"))
         } else if movementPadHasReachedSingleKeyLimit {
             setTipMessage(LocalizationHelper.localizedString(forKey: "Sprint and walk keys are set"))
+        } else if isAnalogStickSelection && !joystickDoubleTapEnabled {
+            setTipMessage(LocalizationHelper.localizedString(forKey: "Double-tap button pressing is disabled."))
         } else if hasButtonThenPadCombination {
             setTipMessage(LocalizationHelper.localizedString(forKey: "A button with touchpad functionality will be created"))
         } else if hasPadThenButtonCombination {
@@ -930,9 +1185,17 @@ struct WidgetPickerView: View {
             resetTipMessage()
         }
     }
+    
+    static var useTabletLayout: Bool {
+        if !PublicUtils.isIPhone {return true}
+        return PublicUtils.isFoldableIPhone && (PublicUtils.hingeStatus != .closed && PublicUtils.isLandscape())
+    }
 
     private var pickerMetrics: WidgetPickerMetrics {
-        WidgetPickerMetrics.make(for: UIDevice.current.userInterfaceIdiom == .phone)
+        WidgetPickerMetrics.make(
+            for: !WidgetPickerView.useTabletLayout,
+            isVerticalBarLeading: presentationState.isVerticalBarLeading
+        )
     }
 
     var body: some View {
@@ -966,25 +1229,41 @@ struct WidgetPickerView: View {
                 triggerIntervalSheet
                     .zIndex(1002)
             }
+
+            if showMacroInsertionMenu {
+                macroInsertionSheet
+                    .zIndex(1003)
+            }
         }
+        .environment(\.widgetPickerOnboardingBridge, onboardingBridge)
+        .onReceive(onboardingBridge?.$stage.eraseToAnyPublisher() ?? Just(nil).eraseToAnyPublisher()) { stage in
+            if stage == .gamepadX { selectedTab = .gamepad }
+            if stage == .keyboardButtons || stage == .mousepad { selectedTab = .keyboard }
+        }
+        .onReceive(Just(Set(poolItems.map(\.cmd)))) { onboardingBridge?.updateSelection($0) }
+        .onReceive(Just(selectedTab.persistenceIdentifier)) { onboardingBridge?.visibleTab = $0 }
+        .onReceive(Just(showCreateWidgetSheet)) { onboardingBridge?.updateSheet($0) }
         .transaction { transaction in
             if suppressKeyboardDrivenLayoutAnimation {
                 transaction.animation = nil
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
-            guard showCreateWidgetSheet || showButtonMacroSheet || showTriggerIntervalSheet else { return }
+            guard showCreateWidgetSheet || showButtonMacroSheet || showTriggerIntervalSheet || showMacroInsertionMenu else { return }
             suppressKeyboardDrivenLayoutAnimation = true
             resetKeyboardAnimationSuppression(using: notification)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { notification in
-            guard showCreateWidgetSheet || showButtonMacroSheet || showTriggerIntervalSheet else { return }
+            guard showCreateWidgetSheet || showButtonMacroSheet || showTriggerIntervalSheet || showMacroInsertionMenu else { return }
             suppressKeyboardDrivenLayoutAnimation = true
             resetKeyboardAnimationSuppression(using: notification)
         }
         .onAppear {
             UISegmentedControl.appearance().apportionsSegmentWidthsByContent = true
             applyInitialConfigurationIfNeeded()
+        }
+        .onReceive(Just(offersGamingWidgetStyles)) { available in
+            if !available && selectedTab == .gamingWidgetStyle { selectedTab = availableTabs[0] }
         }
         .onDisappear {
             UISegmentedControl.appearance().apportionsSegmentWidthsByContent = false
@@ -1010,13 +1289,13 @@ struct WidgetPickerView: View {
 
             GeometryReader { contentProxy in
                 let usesVerticalLayout = contentProxy.size.height > contentProxy.size.width
-                let isPadPortrait = !pickerMetrics.isPhone && usesVerticalLayout
-                let isPhonePortrait = pickerMetrics.isPhone && usesVerticalLayout
+                let isPadPortrait = !pickerMetrics.usePhoneLayout && usesVerticalLayout
+                let isPhonePortrait = pickerMetrics.usePhoneLayout && usesVerticalLayout
                 let verticalOuterPadding = isPhonePortrait ? pickerMetrics.outerPadding * 0.5 : pickerMetrics.outerPadding
                 let reclaimedBottomSafeArea = isPhonePortrait ? contentProxy.safeAreaInsets.bottom : 0
-                let centeredContentTopInset = pickerMetrics.isPhone ? 0 : contentProxy.safeAreaInsets.top
-                let centeredContentBottomInset = pickerMetrics.isPhone ? 0 : contentProxy.safeAreaInsets.bottom
-                let leftWidth = max(pickerMetrics.isPhone ? 0 : 420, contentProxy.size.width * pickerMetrics.leftWidthRatio)
+                let centeredContentTopInset = pickerMetrics.usePhoneLayout ? 0 : contentProxy.safeAreaInsets.top
+                let centeredContentBottomInset = pickerMetrics.usePhoneLayout ? 0 : (PublicUtils.isFoldableIPhone ? 0 : contentProxy.safeAreaInsets.bottom)
+                let leftWidth = max(pickerMetrics.usePhoneLayout ? 0 : 420, contentProxy.size.width * pickerMetrics.leftWidthRatio)
                 let rightWidth = max(
                     pickerMetrics.rightPanelMinWidth,
                     contentProxy.size.width - leftWidth - pickerMetrics.panelSpacing - pickerMetrics.outerPadding * 2
@@ -1030,7 +1309,8 @@ struct WidgetPickerView: View {
                 let sharedVerticalHeight = max(220, sharedVerticalAvailableHeight * 0.5)
                 let verticalPoolHeight = max(220, sharedVerticalHeight + poolVerticalBonusHeight)
                 let verticalPickerHeight = max(220, sharedVerticalAvailableHeight - verticalPoolHeight)
-                let bottomStackPadding = isPhonePortrait ? (verticalOuterPadding - reclaimedBottomSafeArea) : verticalOuterPadding
+                let bottomStackPadding = (isPhonePortrait ? (verticalOuterPadding - reclaimedBottomSafeArea) :
+                                            (PublicUtils.isFoldableIPhone && PublicUtils.hingeStatus != .closed) ? -6 : verticalOuterPadding)
 
                 VStack {
                     Group {
@@ -1054,7 +1334,7 @@ struct WidgetPickerView: View {
                             }
                         }
                     }
-                    .allowsHitTesting(!showGyroPicker && !showCreateWidgetSheet && !showButtonMacroSheet && !showTriggerIntervalSheet)
+                    .allowsHitTesting(!showGyroPicker && !showCreateWidgetSheet && !showButtonMacroSheet && !showTriggerIntervalSheet && !showMacroInsertionMenu)
                     .padding(.top, verticalOuterPadding)
                     .padding(.leading, pickerMetrics.outerPadding)
                     .padding(.trailing, pickerMetrics.outerPadding)
@@ -1085,6 +1365,7 @@ struct WidgetPickerView: View {
         let modeButtonFontSize = isPadPortrait ? 11.0 : max(metrics.tabFontSize, 10)
         let modeButtonHeight = isPadPortrait ? 28.0 : max(metrics.tabHeight, 22)
         let modeButtonHorizontalPadding = isPadPortrait ? 10.0 : 8.0
+        let compactCornerButtons = !PublicUtils.isFoldableRAMCached
         let pickerHeaderMinHeight = isPadPortrait ? 0.0 : 0.0
 
         return ZStack(alignment: .topTrailing) {
@@ -1104,6 +1385,13 @@ struct WidgetPickerView: View {
 
                 ZStack {
                     pickerSurface(metrics: metrics)
+
+                    if offersGamingWidgetStyles {
+                        gamingWidgetStylePicker
+                            .opacity(contentVisibilityOpacity(for: .gamingWidgetStyle))
+                            .allowsHitTesting(isContentInteractive(for: .gamingWidgetStyle))
+                            .accessibility(hidden: !isContentVisible(for: .gamingWidgetStyle))
+                    }
 
                     AbstractGamepadView(
                         gamepadType: selectedGamepadType,
@@ -1221,13 +1509,17 @@ struct WidgetPickerView: View {
                         .shadow(color: Color.black.opacity(0.05), radius: 4, x: 0, y: 2)
                 }
                 .buttonStyle(PlainButtonStyle())
+                .padding(.trailing, metrics.closeButtonTrailingInset)
             }
+            .scaleEffect(compactCornerButtons ? 0.85 : 1, anchor: .topTrailing)
+            .offset(y: compactCornerButtons ? -4 : 0)
         }
         .padding(pickerPanelPadding)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(panelCardFill(metrics: metrics))
         .overlay(panelCardStroke(metrics: metrics))
         .shadow(color: Color.black.opacity(0.08), radius: metrics.panelShadowRadius, x: 0, y: metrics.panelShadowYOffset)
+        .widgetPickerOnboardingAnchor("picker.panel")
     }
 
     private func isContentVisible(for tab: WidgetPickerTab) -> Bool {
@@ -1242,65 +1534,162 @@ struct WidgetPickerView: View {
         isContentVisible(for: tab) ? 1 : 0
     }
 
+    private var gamingWidgetKind: GamingWidgetKind? {
+        guard !isShortcutPickerMode, let first = poolItems.first else { return nil }
+        return GamingWidgetKind.forCommand(Self.selectionIdentifier(for: first.cmd))
+    }
+
+    private var isAnalogStickSelection: Bool { gamingWidgetKind == .joystick }
+    private var offersGamingWidgetStyles: Bool { gamingWidgetKind != nil }
+    private var resolvedGamingWidgetStyle: GamingWidgetStyle {
+        guard let kind = gamingWidgetKind else { return .brokenRing }
+        if let selectedGamingWidgetStyle,
+           (GamingWidgetStyle.availableStyles(for: kind).contains(selectedGamingWidgetStyle)
+            || (kind == .joystick && selectedGamingWidgetStyle == .typeZ)) {
+            return selectedGamingWidgetStyle
+        }
+        return kind.defaultStyle
+    }
+
+    // NULL is the persisted opt-out; bare pads retain the runtime's default LS/RS press.
+    private var joystickDoubleTapEnabled: Bool {
+        !poolItems.contains { Self.selectionIdentifier(for: $0.cmd) == "NULL" }
+    }
+
+    private var joystickDoubleTapBinding: Binding<Bool> {
+        Binding(
+            get: { joystickDoubleTapEnabled },
+            set: { setJoystickDoubleTapEnabled($0) }
+        )
+    }
+
+    private func synchronizePoolSelections() {
+        let activeItems = releaseNodeIndex.map { Array(poolItems.dropFirst($0 + 1)) } ?? poolItems
+        selectedCmds = activeItems.filter { $0.source != .interval }
+            .map { Self.selectionIdentifier(for: $0.cmd) }
+        selectedGyroCommand = poolItems.first(where: { gyroCommands.contains($0.cmd) })?.cmd
+        selectionSyncToken += 1
+        updateTipMessageForCurrentPoolState()
+    }
+
+    private func setJoystickDoubleTapEnabled(_ enabled: Bool) {
+        guard isAnalogStickSelection, let pad = poolItems.first else { return }
+        if enabled {
+            poolItems.removeAll { Self.selectionIdentifier(for: $0.cmd) == "NULL" }
+            if hasTriggerIntervalSlots { rebalanceTriggerIntervalItems() }
+        } else {
+            poolItems = [pad, WidgetPoolItem(
+                cmd: "NULL",
+                source: .keyboard,
+                visualKind: .keyboardButton,
+                staysAtTail: false,
+                displayText: "NULL"
+            )]
+        }
+        synchronizePoolSelections()
+    }
+
+    private var visibleTabs: [WidgetPickerTab] {
+        availableTabs + (offersGamingWidgetStyles ? [.gamingWidgetStyle] : [])
+    }
+
+    private var gamingWidgetStylePicker: some View {
+        ScrollView(.vertical) {
+            VStack(spacing: 12) {
+                ForEach(gamingWidgetKind.map { GamingWidgetStyle.availableStyles(for: $0) } ?? [], id: \.rawValue) { style in
+                    GamingWidgetStyleOptionRow(
+                        style: style,
+                        isSelected: resolvedGamingWidgetStyle == style,
+                        doubleTapEnabled: joystickDoubleTapBinding,
+                        showsDoubleTapToggle: isAnalogStickSelection
+                    ) {
+                        guard resolvedGamingWidgetStyle != style else { return }
+                        var transaction = Transaction(animation: nil)
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            selectedGamingWidgetStyle = style
+                            if isAnalogStickSelection { setJoystickDoubleTapEnabled(style == .minimal) }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+    }
+
     private func widgetPickerTabBar(metrics: WidgetPickerMetrics, isPadPortrait: Bool = false) -> some View {
         let tabSpacing = isPadPortrait ? 8.0 : metrics.tabSpacing
         let tabFontSize = isPadPortrait ? 12.0 : metrics.tabFontSize
         let tabHorizontalPadding = isPadPortrait ? 10.0 : metrics.tabHorizontalPadding
         let tabHeight = isPadPortrait ? 30.0 : metrics.tabHeight
-        let tabMinWidth = isPadPortrait ? 88.0 : (metrics.isPhone ? 43 : 50)
+        let tabMinWidth = isPadPortrait ? 88.0 : (metrics.usePhoneLayout ? 43 : 50)
 
-        return HStack(spacing: tabSpacing) {
-            ForEach(availableTabs) { tab in
-                Button(action: {
-                    selectedTab = tab
-                }) {
-                    Text(tab.title)
-                        .font(.system(size: tabFontSize, weight: .bold, design: .rounded))
-                        .foregroundColor(selectedTab == tab ? Color.white : Color.black.opacity(0.56))
-                        .padding(.horizontal, tabHorizontalPadding)
-                        .frame(minWidth: tabMinWidth)
-                        .frame(height: tabHeight)
-                        .background(
-                            Capsule()
-                                .fill(
-                                    selectedTab == tab
-                                    ? LinearGradient(
-                                        gradient: Gradient(colors: [
-                                            Color(red: 0.18, green: 0.61, blue: 0.67),
-                                            Color(red: 0.13, green: 0.45, blue: 0.52)
-                                        ]),
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: tabSpacing) {
+                ForEach(visibleTabs) { tab in
+                    Button(action: {
+                        selectedTab = tab
+                    }) {
+                        Text(tab == .gamingWidgetStyle && !isAnalogStickSelection
+                             ? LocalizationHelper.localizedString(forKey: "Direction Pad Style") : tab.title)
+                            .font(.system(size: tabFontSize, weight: .bold, design: .rounded))
+                            .foregroundColor(selectedTab == tab ? Color.white : Color.black.opacity(0.56))
+                            .padding(.horizontal, tabHorizontalPadding)
+                            .frame(minWidth: tabMinWidth)
+                            .frame(height: tabHeight)
+                            .background(
+                                Capsule()
+                                    .fill(
+                                        selectedTab == tab
+                                        ? LinearGradient(
+                                            gradient: Gradient(colors: [
+                                                Color(red: 0.18, green: 0.61, blue: 0.67),
+                                                Color(red: 0.13, green: 0.45, blue: 0.52)
+                                            ]),
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                        : LinearGradient(
+                                            gradient: Gradient(colors: tab == .gamingWidgetStyle
+                                                ? [Color(red: 248.0 / 255, green: 228.0 / 255, blue: 181.0 / 255)]
+                                                : [Color.white.opacity(0.75), Color.white.opacity(0.38)]),
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
                                     )
-                                    : LinearGradient(
-                                        gradient: Gradient(colors: [
-                                            Color.white.opacity(0.75),
-                                            Color.white.opacity(0.38)
-                                        ]),
-                                        startPoint: .top,
-                                        endPoint: .bottom
+                                    .shadow(
+                                        color: tab == .gamingWidgetStyle && selectedTab != tab
+                                            ? Color(red: 248.0 / 255, green: 228.0 / 255, blue: 181.0 / 255).opacity(0.28)
+                                            : Color.clear,
+                                        radius: 6, x: 0, y: 2
                                     )
-                                )
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.white.opacity(selectedTab == tab ? 0.18 : 0.55), lineWidth: 1)
-                        )
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(
+                                        tab == .gamingWidgetStyle && selectedTab != tab
+                                            ? Color(red: 255.0 / 255, green: 240.0 / 255, blue: 204.0 / 255).opacity(0.75)
+                                            : Color.white.opacity(selectedTab == tab ? 0.18 : 0.55),
+                                        lineWidth: 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(PlainButtonStyle())
                 }
-                .buttonStyle(PlainButtonStyle())
             }
         }
+        .frame(height: tabHeight)
     }
 
     private func widgetPoolPanel(metrics: WidgetPickerMetrics, isPadPortrait: Bool) -> some View {
         let poolTitleFontSize = isPadPortrait ? 20.0 : metrics.poolTitleFontSize
         let poolSubtitleFontSize = isPadPortrait ? 11.0 : metrics.subtitleFontSize
-        let poolHeaderSpacing = metrics.headerSpacing + (metrics.isPhone ? 0 : (isPadPortrait ? 2 : 19))
+        let poolHeaderSpacing = metrics.headerSpacing + (metrics.usePhoneLayout ? 0 : (isPadPortrait ? 2 : 19))
         let poolTipHeight = isPadPortrait ? 54.0 : metrics.tipHeight
         let poolTipFontSize = isPadPortrait ? 11.0 : metrics.tipFontSize
         let poolChipHeight = isPadPortrait ? 36.0 : metrics.chipHeight
         let poolChipFontSize = isPadPortrait ? 12.0 : metrics.chipFontSize
-        let poolGridWidth: CGFloat? = isPadPortrait ? min(240, UIScreen.main.bounds.width * 0.34) : nil
+        let poolGridWidth: CGFloat? = isPadPortrait ? min(240, PublicUtils.currentScreen.bounds.width * 0.34) : nil
 
         return VStack(alignment: .leading, spacing: metrics.poolSectionSpacing) {
             VStack(alignment: .leading, spacing: poolHeaderSpacing) {
@@ -1314,11 +1703,12 @@ struct WidgetPickerView: View {
                 Text(LocalizationHelper.localizedString(forKey: "Selected widgets are queued here in tap order."))
                     .font(.system(size: poolSubtitleFontSize, weight: .medium, design: .rounded))
                     .foregroundColor(Color.black.opacity(0.48))
-                    .lineLimit(metrics.isPhone ? 1 : 2)
+                    .lineLimit(metrics.usePhoneLayout ? 1 : 2)
                     .minimumScaleFactor(0.85)
             }
 
             poolTipArea(metrics: metrics, customHeight: poolTipHeight, customFontSize: poolTipFontSize)
+                .widgetPickerOnboardingAnchor("pool.tip")
 
             WidgetPoolGridView(
                 items: poolItems,
@@ -1329,12 +1719,13 @@ struct WidgetPickerView: View {
                 scrollRequestToken: poolAutoScrollRequestToken
             )
                 .id(poolGridInteractionResetToken)
+                .widgetPickerOnboardingAnchor("pool.grid")
                 .aspectRatio(1, contentMode: .fit)
                 .frame(maxWidth: poolGridWidth ?? .infinity, alignment: .center)
                 .frame(maxWidth: .infinity, alignment: .center)
 
             if keyboardPickerMode != .shortcutPicker {
-                HStack(spacing: metrics.isPhone ? 8 : 12) {
+                HStack(spacing: metrics.usePhoneLayout ? 8 : 12) {
                     PoolActionChip(
                         title: LocalizationHelper.localizedString(forKey: "Gyro button"),
                         isPrimary: false,
@@ -1368,18 +1759,19 @@ struct WidgetPickerView: View {
                         }
                     )
                     PoolActionChip(
-                        title: LocalizationHelper.localizedString(forKey: "Insert trigger interval"),
+                        title: "Insert macro".localized,
                         isPrimary: false,
                         height: poolChipHeight,
                         fontSize: poolChipFontSize,
                         cornerRadius: metrics.chipCornerRadius
                     ) {
-                        handleInsertTriggerIntervalTap()
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        showMacroInsertionMenu = true
                     }
                 }
             }
 
-            HStack(spacing: metrics.isPhone ? 8 : 12) {
+            HStack(spacing: metrics.usePhoneLayout ? 8 : 12) {
                 PoolActionChip(
                     title: isShortcutPickerMode
                         ? LocalizationHelper.localizedString(forKey: "Create shortcut")
@@ -1393,6 +1785,7 @@ struct WidgetPickerView: View {
                 ) {
                     presentCreateWidgetSheet(for: .create)
                 }
+                .widgetPickerOnboardingAnchor("create")
 
                 if isEditMode {
                     PoolActionChip(
@@ -1404,6 +1797,7 @@ struct WidgetPickerView: View {
                     ) {
                         presentCreateWidgetSheet(for: .modify)
                     }
+                    .widgetPickerOnboardingAnchor("modify")
                 }
 
                 PoolActionChip(
@@ -1421,13 +1815,16 @@ struct WidgetPickerView: View {
                     resetToken += 1
                     selectionSyncToken += 1
                 }
+                .widgetPickerOnboardingAnchor("reset")
             }
+            .widgetPickerOnboardingAnchor("pool.actions")
         }
         .padding(metrics.panelPadding)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(panelCardFill(metrics: metrics))
         .overlay(panelCardStroke(metrics: metrics))
         .shadow(color: Color.black.opacity(0.08), radius: metrics.panelShadowRadius, x: 0, y: metrics.panelShadowYOffset)
+        .widgetPickerOnboardingAnchor("pool.panel")
     }
 
     private func poolTipArea(metrics: WidgetPickerMetrics, customHeight: CGFloat? = nil, customFontSize: CGFloat? = nil) -> some View {
@@ -1448,7 +1845,7 @@ struct WidgetPickerView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                 }
-                .padding(.horizontal, metrics.isPhone ? 10 : 14)
+                .padding(.horizontal, metrics.usePhoneLayout ? 10 : 14)
             )
     }
 
@@ -1491,18 +1888,32 @@ struct WidgetPickerView: View {
     }
 
     private func appendCommand(_ cmd: String, source: WidgetPoolSource) {
+        guard !cmd.isEmpty else { return }
+        if isAnalogStickSelection {
+            if Self.selectionIdentifier(for: cmd) == "NULL" {
+                setJoystickDoubleTapEnabled(false)
+                return
+            }
+            // An accepted replacement button opts back in before entering the pool.
+            if !joystickDoubleTapEnabled { setJoystickDoubleTapEnabled(true) }
+        }
         let existingCount = poolItems.count
         let shouldRebalanceTriggerIntervals = hasTriggerIntervalSlots
-        guard !cmd.isEmpty else { return }
+        let resolvedCommand = releaseNodeIndex != nil && (source == .gamepad || source == .keyboard)
+            && !gamepadPadCommands.contains(cmd) && !keyboardPadCommands.contains(cmd)
+            && Self.macroDuration(for: cmd) == nil ? "\(cmd).30" : cmd
         let item = WidgetPoolItem(
-            cmd: cmd,
+            cmd: resolvedCommand,
             source: source,
             visualKind: visualKind(for: cmd, source: source),
             staysAtTail: shouldMarkItemAsTailLocked(cmd: cmd, source: source, existingCount: existingCount),
-            displayText: keyboardPoolDisplayText(for: cmd, source: source)
+            displayText: resolvedCommand != cmd ? macroDisplayText(for: resolvedCommand, source: source) : keyboardPoolDisplayText(for: cmd, source: source)
         )
 
-        if shouldInsertCommandAtFront(cmd) {
+        if releaseNodeIndex != nil {
+            selectedCmds.append(Self.selectionIdentifier(for: cmd))
+            poolItems.append(item)
+        } else if shouldInsertCommandAtFront(cmd) {
             selectedCmds.insert(Self.selectionIdentifier(for: cmd), at: 0)
             poolItems.insert(item, at: 0)
         } else if shouldKeepItemAtPoolTail(item), !poolItems.isEmpty {
@@ -1522,6 +1933,10 @@ struct WidgetPickerView: View {
             rebalanceTriggerIntervalItems()
         }
         normalizeLeadingFunctionalItemPriorityIfNeeded()
+        if isAnalogStickSelection, poolItems.count == 1, selectedGamingWidgetStyle != .minimal {
+            setJoystickDoubleTapEnabled(false)
+        }
+        selectionSyncToken += 1
         poolAutoScrollTargetItemID = item.id
         poolAutoScrollRequestToken += 1
         updateTipMessageForCurrentPoolState()
@@ -1588,6 +2003,8 @@ struct WidgetPickerView: View {
     }
 
     private func shouldInsertCommandAtFront(_ cmd: String) -> Bool {
+        // Keep a leading joystick as a pad when adding its double-tap buttons.
+        if isAnalogStickSelection { return false }
         if leadingPriorityFunctionalCommands.contains(Self.selectionIdentifier(for: cmd)) {
             return true
         }
@@ -1614,6 +2031,7 @@ struct WidgetPickerView: View {
     private func normalizeLeadingFunctionalItemPriorityIfNeeded() {
         guard let leadingItemIndex = poolItems.firstIndex(where: {
             leadingPriorityFunctionalCommands.contains(Self.selectionIdentifier(for: $0.cmd))
+                && !isAfterReleaseNode($0)
         }), leadingItemIndex > 0 else {
             return
         }
@@ -1739,7 +2157,7 @@ struct WidgetPickerView: View {
         wasdSingleCommands.contains(cmd) || arrowSingleCommands.contains(cmd) || dpadSingleCommands.contains(cmd)
     }
 
-    private func removeCommand(_ cmd: String, source: WidgetPoolSource) {
+    private func removeCommand(_ cmd: String, source: WidgetPoolSource, itemID: UUID? = nil) {
         guard !cmd.isEmpty else { return }
 
         let shouldRebalanceTriggerIntervals = hasTriggerIntervalSlots && source != .interval
@@ -1751,7 +2169,7 @@ struct WidgetPickerView: View {
             }
         }
 
-        if let itemIndex = poolItems.firstIndex(where: { $0.cmd == cmd && $0.source == source }) {
+        if let itemIndex = poolItems.firstIndex(where: { itemID != nil ? $0.id == itemID : ($0.cmd == cmd && $0.source == source) }) {
             poolItems.remove(at: itemIndex)
         }
 
@@ -1765,7 +2183,8 @@ struct WidgetPickerView: View {
 
     private func removePoolItem(_ item: WidgetPoolItem) {
         let deselectionCommand = Self.selectionIdentifier(for: item.cmd)
-        removeCommand(item.cmd, source: item.source)
+        removeCommand(item.cmd, source: item.source, itemID: item.id)
+        synchronizePoolSelections()
         let shouldClearHighlight = !selectedCmds.contains(deselectionCommand)
 
         switch item.source {
@@ -1791,6 +2210,7 @@ struct WidgetPickerView: View {
     }
 
     private func handlePoolItemTap(_ item: WidgetPoolItem) {
+        if item.cmd == "|" { removePoolItem(item); synchronizePoolSelections(); return }
         if isTriggerIntervalItem(item) {
             prepareTriggerIntervalSheet(for: item)
             showTriggerIntervalSheet = true
@@ -1816,6 +2236,7 @@ struct WidgetPickerView: View {
 
     private func shouldPresentButtonMacroSheet(for item: WidgetPoolItem) -> Bool {
         guard !isShortcutPickerMode else { return false }
+        if isAnalogStickSelection, Self.selectionIdentifier(for: item.cmd) == "NULL" { return false }
         guard !containsMovementDirectionPad else { return false }
         switch item.visualKind {
         case .keyboardButton, .gamepadButton:
@@ -1840,7 +2261,7 @@ struct WidgetPickerView: View {
                 buttonMacroDuration = buttonMacroTimedMinimumDuration
             }
         } else {
-            buttonMacroMode = .holdUntilRelease
+            buttonMacroMode = isAfterReleaseNode(item) ? .tap : .holdUntilRelease
         }
         normalizeButtonMacroState()
     }
@@ -1996,7 +2417,33 @@ struct WidgetPickerView: View {
     }
 
     private func isTriggerIntervalItem(_ item: WidgetPoolItem) -> Bool {
-        item.visualKind == .triggerInterval
+        item.visualKind == .triggerInterval && item.cmd != "|"
+    }
+
+    private var releaseNodeIndex: Int? { poolItems.firstIndex { $0.cmd == "|" } }
+
+    private func isAfterReleaseNode(_ item: WidgetPoolItem) -> Bool {
+        guard let node = releaseNodeIndex, let index = poolItems.firstIndex(where: { $0.id == item.id }) else { return false }
+        return index > node
+    }
+
+    private var availableButtonMacroModes: [WidgetButtonMacroMode] {
+        guard let id = editingButtonMacroItemID, let item = poolItems.first(where: { $0.id == id }),
+              isAfterReleaseNode(item) else { return WidgetButtonMacroMode.allCases }
+        return [.timedRelease, .tap]
+    }
+
+    private func insertReleaseExecutionSign() {
+        guard releaseNodeIndex == nil, poolItems.contains(where: isButtonItem) else { return }
+        guard occupiedSlots < maxPoolSlots else {
+            setTipMessage("Widget pool is full".localized, type: .error)
+            return
+        }
+        poolItems.append(WidgetPoolItem(cmd: "|", source: .interval, visualKind: .triggerInterval,
+                                        staysAtTail: false, displayText: "Release".localized))
+        synchronizePoolSelections()
+        poolAutoScrollTargetItemID = poolItems.last?.id
+        poolAutoScrollRequestToken += 1
     }
 
     private func isButtonItem(_ item: WidgetPoolItem) -> Bool {
@@ -2031,31 +2478,37 @@ struct WidgetPickerView: View {
     }
 
     private func rebalanceTriggerIntervalItems(defaultMilliseconds: Int? = nil) {
-        let baseItems = poolItems.filter { !isTriggerIntervalItem($0) }
-        let buttonCount = baseItems.filter(isButtonItem).count
-        guard buttonCount >= 2 else {
-            poolItems = baseItems
-            return
+        func rebalance(_ items: [WidgetPoolItem]) -> [WidgetPoolItem] {
+            let baseItems = items.filter { !isTriggerIntervalItem($0) }
+            let buttonCount = baseItems.filter(isButtonItem).count
+            guard buttonCount >= 2 else {
+                return baseItems
+            }
+
+            let existingValues = items.filter(isTriggerIntervalItem).compactMap { Self.triggerIntervalMilliseconds(for: $0.cmd) }
+            var nextIntervalIndex = 0
+            var remainingButtons = buttonCount
+            var rebuiltItems: [WidgetPoolItem] = []
+
+            for item in baseItems {
+                rebuiltItems.append(item)
+                guard isButtonItem(item) else { continue }
+                remainingButtons -= 1
+                guard remainingButtons > 0 else { continue }
+                let milliseconds = defaultMilliseconds
+                    ?? (nextIntervalIndex < existingValues.count ? existingValues[nextIntervalIndex] : nil)
+                    ?? 0
+                rebuiltItems.append(makeTriggerIntervalItem(milliseconds: milliseconds))
+                nextIntervalIndex += 1
+            }
+
+            return rebuiltItems
         }
-
-        let existingValues = triggerIntervalItems.compactMap { Self.triggerIntervalMilliseconds(for: $0.cmd) }
-        var nextIntervalIndex = 0
-        var remainingButtons = buttonCount
-        var rebuiltItems: [WidgetPoolItem] = []
-
-        for item in baseItems {
-            rebuiltItems.append(item)
-            guard isButtonItem(item) else { continue }
-            remainingButtons -= 1
-            guard remainingButtons > 0 else { continue }
-            let milliseconds = defaultMilliseconds
-                ?? (nextIntervalIndex < existingValues.count ? existingValues[nextIntervalIndex] : nil)
-                ?? 0
-            rebuiltItems.append(makeTriggerIntervalItem(milliseconds: milliseconds))
-            nextIntervalIndex += 1
+        if let node = releaseNodeIndex {
+            poolItems = rebalance(Array(poolItems[..<node])) + [poolItems[node]] + rebalance(Array(poolItems.dropFirst(node + 1)))
+        } else {
+            poolItems = rebalance(poolItems)
         }
-
-        poolItems = rebuiltItems
         normalizeLeadingFunctionalItemPriorityIfNeeded()
     }
 
@@ -2076,7 +2529,13 @@ struct WidgetPickerView: View {
             return
         }
 
-        let requiredSlots = buttonCount - 1
+        let requiredSlots: Int
+        if let node = releaseNodeIndex {
+            requiredSlots = max(0, poolItems[..<node].filter(isButtonItem).count - 1)
+                + max(0, poolItems.dropFirst(node + 1).filter(isButtonItem).count - 1)
+        } else {
+            requiredSlots = buttonCount - 1
+        }
         guard occupiedSlots + requiredSlots <= maxPoolSlots else {
             setTipMessage(LocalizationHelper.localizedString(forKey: "Not enough room to insert trigger interval slots"), type: .error)
             return
@@ -2166,8 +2625,15 @@ struct WidgetPickerView: View {
     }
 
     private func canSelectCommand(_ cmd: String, source: WidgetPoolSource) -> Bool {
+        if onboardingBridge?.allowsSelection(cmd) == false { return false }
         if selectedCmds.contains(Self.selectionIdentifier(for: cmd)) {
             return canAppendDuplicateCommand(cmd, source: source)
+        }
+
+        // Selecting NULL replaces the joystick's entire button tail, even in a full pool.
+        if isAnalogStickSelection, Self.selectionIdentifier(for: cmd) == "NULL" {
+            resetTipMessage()
+            return true
         }
 
         if movementPadHasReachedSingleKeyLimit {
@@ -2385,18 +2851,18 @@ struct WidgetPickerView: View {
     }
 
     private var createWidgetSheet: some View {
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let contentSpacing: CGFloat = isPhone ? 10 : 16
-        let sectionSpacing: CGFloat = isPhone ? 7 : 10
-        let fieldHeight: CGFloat = isPhone ? 30 : 38
-        let segmentedControlHeight: CGFloat = isPhone ? 36 : 38
-        let actionSpacing: CGFloat = isPhone ? 8 : 12
-        let actionHeight: CGFloat = isPhone ? 34 : 44
-        let actionFontSize: CGFloat = isPhone ? 13 : 15
-        let cardPadding: CGFloat = isPhone ? 12 : 18
-        let cardMaxWidth: CGFloat = isPhone ? 320 : 420
-        let cardCornerRadius: CGFloat = isPhone ? 22 : 28
-        let horizontalInset: CGFloat = isPhone ? 14 : 24
+        let usePhoneLayout = pickerMetrics.usePhoneLayout
+        let contentSpacing: CGFloat = usePhoneLayout ? 10 : 16
+        let sectionSpacing: CGFloat = usePhoneLayout ? 7 : 10
+        let fieldHeight: CGFloat = usePhoneLayout ? 30 : 38
+        let segmentedControlHeight: CGFloat = usePhoneLayout ? 36 : 38
+        let actionSpacing: CGFloat = usePhoneLayout ? 8 : 12
+        let actionHeight: CGFloat = usePhoneLayout ? 34 : 44
+        let actionFontSize: CGFloat = usePhoneLayout ? 13 : 15
+        let cardPadding: CGFloat = usePhoneLayout ? 12 : 18
+        let cardMaxWidth: CGFloat = usePhoneLayout ? 320 : 420
+        let cardCornerRadius: CGFloat = usePhoneLayout ? 22 : 28
+        let horizontalInset: CGFloat = usePhoneLayout ? 14 : 24
         return ZStack {
             Color.black.opacity(0.28)
                 .edgesIgnoringSafeArea(.all)
@@ -2411,6 +2877,7 @@ struct WidgetPickerView: View {
                                     text: $widgetButtonLabel
                                 )
                                 .frame(height: fieldHeight)
+                                .widgetPickerOnboardingAnchor("label")
                             }
                             .zIndex(40)
                         }
@@ -2501,8 +2968,9 @@ struct WidgetPickerView: View {
                     ) {
                         submitWidgetPayload()
                     }
+                    .widgetPickerOnboardingAnchor("confirm")
                 }
-                .padding(.top, isPhone ? 2 : 0)
+                .padding(.top, usePhoneLayout ? 2 : 0)
                 .zIndex(0)
             }
             .padding(cardPadding)
@@ -2521,19 +2989,89 @@ struct WidgetPickerView: View {
         .widgetPickerIgnoreKeyboardSafeAreaWhenAvailable()
     }
 
+    private var macroInsertionSheet: some View {
+        let usePhoneLayout = !WidgetPickerView.useTabletLayout
+        let contentSpacing: CGFloat = usePhoneLayout ? 10 : 16
+        let actionHeight: CGFloat = usePhoneLayout ? 34 : 44
+        let actionFontSize: CGFloat = usePhoneLayout ? 13 : 15
+        let cardPadding: CGFloat = usePhoneLayout ? 12 : 18
+        let cardMaxWidth: CGFloat = usePhoneLayout ? 320 : 420
+        let cardCornerRadius: CGFloat = usePhoneLayout ? 22 : 28
+        let horizontalInset: CGFloat = usePhoneLayout ? 14 : 24
+
+        return ZStack {
+            Color.black.opacity(0.28)
+                .edgesIgnoringSafeArea(.all)
+                .contentShape(Rectangle())
+                .onTapGesture { showMacroInsertionMenu = false }
+
+            VStack(alignment: .leading, spacing: contentSpacing) {
+                createWidgetSection(title: "Insert macro".localized) {
+                    VStack(spacing: contentSpacing) {
+                        PoolActionChip(
+                            title: "Insert trigger interval".localized,
+                            isPrimary: true,
+                            height: actionHeight,
+                            fontSize: actionFontSize,
+                            cornerRadius: 14
+                        ) {
+                            showMacroInsertionMenu = false
+                            handleInsertTriggerIntervalTap()
+                        }
+
+                        PoolActionChip(
+                            title: "Release execution sign".localized,
+                            isPrimary: true,
+                            height: actionHeight,
+                            fontSize: actionFontSize,
+                            cornerRadius: 14
+                        ) {
+                            showMacroInsertionMenu = false
+                            insertReleaseExecutionSign()
+                        }
+                        .disabled(releaseNodeIndex != nil || buttonItemsInPool.isEmpty)
+                        .opacity(releaseNodeIndex == nil && !buttonItemsInPool.isEmpty ? 1 : 0.45)
+                    }
+                }
+
+                PoolActionChip(
+                    title: "Cancel".localized,
+                    isPrimary: false,
+                    height: actionHeight,
+                    fontSize: actionFontSize,
+                    cornerRadius: 14
+                ) {
+                    showMacroInsertionMenu = false
+                }
+            }
+            .padding(cardPadding)
+            .frame(maxWidth: cardMaxWidth)
+            .background(
+                RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                    .fill(Color(red: 0.94, green: 0.97, blue: 0.98).opacity(0.98))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                            .stroke(Color.white.opacity(0.96), lineWidth: 1.1)
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.12), radius: 24, x: 0, y: 12)
+            .padding(.horizontal, horizontalInset)
+        }
+    }
+
     private var buttonMacroSheet: some View {
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let contentSpacing: CGFloat = isPhone ? 10 : 16
-        let sectionSpacing: CGFloat = isPhone ? 7 : 10
-        let fieldHeight: CGFloat = isPhone ? 30 : 38
-        let segmentedControlHeight: CGFloat = isPhone ? 36 : 38
-        let actionSpacing: CGFloat = isPhone ? 8 : 12
-        let actionHeight: CGFloat = isPhone ? 34 : 44
-        let actionFontSize: CGFloat = isPhone ? 13 : 15
-        let cardPadding: CGFloat = isPhone ? 12 : 18
-        let cardMaxWidth: CGFloat = isPhone ? 320 : 420
-        let cardCornerRadius: CGFloat = isPhone ? 22 : 28
-        let horizontalInset: CGFloat = isPhone ? 14 : 24
+        let usePhoneLayout = !WidgetPickerView.useTabletLayout
+        let contentSpacing: CGFloat = usePhoneLayout ? 10 : 16
+        let sectionSpacing: CGFloat = usePhoneLayout ? 7 : 10
+        let fieldHeight: CGFloat = usePhoneLayout ? 30 : 38
+        let segmentedControlHeight: CGFloat = usePhoneLayout ? 36 : 38
+        let actionSpacing: CGFloat = usePhoneLayout ? 8 : 12
+        let actionHeight: CGFloat = usePhoneLayout ? 34 : 44
+        let actionFontSize: CGFloat = usePhoneLayout ? 13 : 15
+        let cardPadding: CGFloat = usePhoneLayout ? 12 : 18
+        let cardMaxWidth: CGFloat = usePhoneLayout ? 320 : 420
+        let cardCornerRadius: CGFloat = usePhoneLayout ? 22 : 28
+        let horizontalInset: CGFloat = usePhoneLayout ? 14 : 24
         return ZStack {
             Color.black.opacity(0.28)
                 .edgesIgnoringSafeArea(.all)
@@ -2547,7 +3085,7 @@ struct WidgetPickerView: View {
                             controlHeight: segmentedControlHeight
                         ) {
                             Picker("", selection: buttonMacroModeSelectionBinding) {
-                                ForEach(WidgetButtonMacroMode.allCases) { mode in
+                                ForEach(availableButtonMacroModes) { mode in
                                     Text(mode.title).tag(mode.rawValue)
                                 }
                             }
@@ -2618,7 +3156,7 @@ struct WidgetPickerView: View {
                         applyButtonMacroChanges()
                     }
                 }
-                .padding(.top, isPhone ? 2 : 0)
+                .padding(.top, usePhoneLayout ? 2 : 0)
                 .zIndex(0)
             }
             .padding(cardPadding)
@@ -2638,18 +3176,18 @@ struct WidgetPickerView: View {
     }
     
     private var triggerIntervalSheet: some View {
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let contentSpacing: CGFloat = isPhone ? 10 : 16
-        let sectionSpacing: CGFloat = isPhone ? 7 : 10
-        let fieldHeight: CGFloat = isPhone ? 30 : 38
-        let segmentedControlHeight: CGFloat = isPhone ? 36 : 38
-        let actionSpacing: CGFloat = isPhone ? 8 : 12
-        let actionHeight: CGFloat = isPhone ? 34 : 44
-        let actionFontSize: CGFloat = isPhone ? 13 : 15
-        let cardPadding: CGFloat = isPhone ? 12 : 18
-        let cardMaxWidth: CGFloat = isPhone ? 320 : 420
-        let cardCornerRadius: CGFloat = isPhone ? 22 : 28
-        let horizontalInset: CGFloat = isPhone ? 14 : 24
+        let usePhoneLayout = pickerMetrics.usePhoneLayout
+        let contentSpacing: CGFloat = usePhoneLayout ? 10 : 16
+        let sectionSpacing: CGFloat = usePhoneLayout ? 7 : 10
+        let fieldHeight: CGFloat = usePhoneLayout ? 30 : 38
+        let segmentedControlHeight: CGFloat = usePhoneLayout ? 36 : 38
+        let actionSpacing: CGFloat = usePhoneLayout ? 8 : 12
+        let actionHeight: CGFloat = usePhoneLayout ? 34 : 44
+        let actionFontSize: CGFloat = usePhoneLayout ? 13 : 15
+        let cardPadding: CGFloat = usePhoneLayout ? 12 : 18
+        let cardMaxWidth: CGFloat = usePhoneLayout ? 320 : 420
+        let cardCornerRadius: CGFloat = usePhoneLayout ? 22 : 28
+        let horizontalInset: CGFloat = usePhoneLayout ? 14 : 24
 
         return ZStack {
             Color.black.opacity(0.28)
@@ -2717,7 +3255,7 @@ struct WidgetPickerView: View {
                         applyTriggerIntervalChanges()
                     }
                 }
-                .padding(.top, isPhone ? 2 : 0)
+                .padding(.top, usePhoneLayout ? 2 : 0)
                 .zIndex(0)
             }
             .padding(cardPadding)
@@ -2761,7 +3299,7 @@ struct WidgetPickerView: View {
                     controlHeight: segmentedControlHeight
                 ) {
                     Picker("", selection: buttonMacroModeSelectionBinding) {
-                        ForEach(WidgetButtonMacroMode.allCases) { mode in
+                        ForEach(availableButtonMacroModes) { mode in
                             Text(mode.title).tag(mode.rawValue)
                         }
                     }
@@ -2869,12 +3407,12 @@ struct WidgetPickerView: View {
         clipsContentToBounds: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let titleFontSize: CGFloat = isPhone ? 11.5 : 13
-        let sectionSpacing: CGFloat = isPhone ? 5 : 7
-        let sectionHorizontalPadding: CGFloat = isPhone ? 9 : 12
-        let sectionVerticalPadding: CGFloat = isPhone ? 6 : 10
-        let sectionCornerRadius: CGFloat = isPhone ? 12 : 14
+        let usePhoneLayout = pickerMetrics.usePhoneLayout
+        let titleFontSize: CGFloat = usePhoneLayout ? 11.5 : 13
+        let sectionSpacing: CGFloat = usePhoneLayout ? 5 : 7
+        let sectionHorizontalPadding: CGFloat = usePhoneLayout ? 9 : 12
+        let sectionVerticalPadding: CGFloat = usePhoneLayout ? 6 : 10
+        let sectionCornerRadius: CGFloat = usePhoneLayout ? 12 : 14
 
         return VStack(alignment: .leading, spacing: sectionSpacing) {
             Text(title)
@@ -2950,7 +3488,7 @@ struct WidgetPickerView: View {
     */
 
     private var firstPoolItem: WidgetPoolItem? {
-        poolItems.first(where: { !isTriggerIntervalItem($0) })
+        poolItems.first(where: { $0.source != .interval })
     }
 
     private var targetWidgetKind: WidgetCreateTargetKind {
@@ -3003,7 +3541,7 @@ struct WidgetPickerView: View {
 
     private var forcedComboMode: WidgetCreateComboMode? {
         guard showsComboModeControl else { return nil }
-        if hasTriggerIntervalSlots {
+        if hasTriggerIntervalSlots || releaseNodeIndex != nil {
             return .skill
         }
         if targetWidgetKind == .button && (hasPadCommand || hasGamepadButtonCommand) {
@@ -3069,7 +3607,9 @@ struct WidgetPickerView: View {
 
     private var widgetPayloadPreviewText: String {
         let payload = makeWidgetPayload()
-        return "{\n  \"cmdString\": \"\(payload["cmdString"] ?? "")\",\n  \"buttonLabel\": \"\(payload["buttonLabel"] ?? "")\",\n  \"shape\": \"\(payload["shape"] ?? "")\"\n}"
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { return "" }
+        return text
     }
 
     private var isShortcutPickerMode: Bool {
@@ -3175,29 +3715,42 @@ struct WidgetPickerView: View {
         setCreateWidgetSheetVisible(false)
     }
 
-    private func makeWidgetPayload() -> [String: String] {
-        [
+    private func makeWidgetPayload() -> [String: Any] {
+        var payload: [String: Any] = [
             "cmdString": buildCmdString(),
             "buttonLabel": targetWidgetKind == .button ? resolvedWidgetButtonLabel() : "",
             "shape": targetWidgetKind == .button ? widgetShape.rawValue : "",
             "pickerAction": pendingSubmissionAction.payloadValue,
             "shortcutIdentifier": shortcutIdentifier ?? ""
         ]
+        if offersGamingWidgetStyles {
+            payload[WidgetAdditionalPayload.payloadKey] = WidgetAdditionalPayload(gamingWidgetStyle: resolvedGamingWidgetStyle).dictionary
+        }
+        return payload
     }
 
     private func buildCmdString() -> String {
+        guard let node = releaseNodeIndex else { return buildCmdString(for: poolItems) }
+        let press = buildCmdString(for: Array(poolItems[..<node]))
+        let release = buildCmdString(for: Array(poolItems.dropFirst(node + 1)))
+        return press.isEmpty && release.isEmpty ? "" : press + "|" + release
+    }
+
+    private func buildCmdString(for items: [WidgetPoolItem]) -> String {
         if isShortcutPickerMode {
-            var cmdString = poolItems.map(\.cmd).joined(separator: "+")
+            var cmdString = items.map(\.cmd).joined(separator: "+")
             if shortcutPickerButtonMode == .tapToToggle, !cmdString.isEmpty {
                 cmdString += "+NULL"
             }
             return cmdString
         }
 
+        let triggerIntervalItems = items.filter(isTriggerIntervalItem)
+        let hasTriggerIntervalSlots = !triggerIntervalItems.isEmpty
         let joiner = comboJoiner
         if hasTriggerIntervalSlots {
             let intervalValues = triggerIntervalItems.compactMap { Self.triggerIntervalMilliseconds(for: $0.cmd) }
-            let nonIntervalCommands = poolItems.filter { !isTriggerIntervalItem($0) }.map(\.cmd)
+            let nonIntervalCommands = items.filter { !isTriggerIntervalItem($0) }.map(\.cmd)
             guard !nonIntervalCommands.isEmpty else { return "" }
 
             if intervalValues.allSatisfy({ $0 == 0 }) {
@@ -3216,7 +3769,7 @@ struct WidgetPickerView: View {
                 return cmdString
             }
 
-            let inlineTokens = poolItems.compactMap { item -> String? in
+            let inlineTokens = items.compactMap { item -> String? in
                 if isTriggerIntervalItem(item) {
                     guard let milliseconds = Self.triggerIntervalMilliseconds(for: item.cmd), milliseconds > 0 else {
                         return nil
@@ -3228,11 +3781,11 @@ struct WidgetPickerView: View {
             return inlineTokens.joined(separator: joiner)
         }
 
-        let payloadCommands = poolItems.map(\.cmd)
+        let payloadCommands = items.map(\.cmd)
         guard !payloadCommands.isEmpty else { return "" }
         var cmdString = (comboJoiner == "+" && payloadCommands.count == 1) ? "\(payloadCommands[0])+" : payloadCommands.joined(separator: joiner)
 
-        let shouldAppendInterval = effectiveWidgetComboMode != .shortcut
+        let shouldAppendInterval = releaseNodeIndex == nil && effectiveWidgetComboMode != .shortcut
             && effectiveTriggerIntervalValue != 0
             && (hasPadCommand || effectiveWidgetComboMode == .skill)
         if shouldAppendInterval {
@@ -3255,10 +3808,15 @@ struct WidgetPickerView: View {
     }
 
     private func defaultWidgetButtonLabel() -> String {
-        if let selectedFunctionalButtonOption {
+        if let selectedFunctionalButtonOption, releaseNodeIndex == nil {
             return selectedFunctionalButtonOption.localizationKey
         }
 
+        if let node = releaseNodeIndex {
+            let pressLabel = poolItems[..<node].compactMap(defaultLabelPart(for:)).joined(separator: comboJoiner)
+            let releaseLabel = poolItems.dropFirst(node + 1).compactMap(defaultLabelPart(for:)).joined(separator: comboJoiner)
+            return sanitizedAutoButtonLabel(pressLabel + "|" + releaseLabel)
+        }
         let labelParts = poolItems.compactMap(defaultLabelPart(for:))
         guard !labelParts.isEmpty else { return "" }
         return sanitizedAutoButtonLabel(labelParts.joined(separator: comboJoiner))
@@ -3269,7 +3827,7 @@ struct WidgetPickerView: View {
     }
 
     private func defaultLabelPart(for item: WidgetPoolItem) -> String? {
-        if isTriggerIntervalItem(item) {
+        if item.source == .interval {
             return nil
         }
         if let displayText = item.displayText?.trimmingCharacters(in: .whitespacesAndNewlines), !displayText.isEmpty {
@@ -3303,7 +3861,7 @@ struct WidgetPickerView: View {
     }
 
     private var comboJoiner: String {
-        (isShortcutPickerMode || effectiveWidgetComboMode == .shortcut)
+        releaseNodeIndex == nil && (isShortcutPickerMode || effectiveWidgetComboMode == .shortcut)
         && selectedFunctionalButtonOption?.allowsShortcutCombo != false ? "+" : "-"
     }
 
@@ -3316,6 +3874,7 @@ struct WidgetPickerView: View {
     }
 
     private func persistCurrentTabSelection() {
+        guard selectedTab != .gamingWidgetStyle else { return }
         UserDefaults.standard.set(selectedTab.persistenceIdentifier, forKey: Self.lastSelectedTabDefaultsKey)
     }
 
@@ -3348,6 +3907,13 @@ struct WidgetPickerView: View {
         }
         normalizeLeadingFunctionalItemPriorityIfNeeded()
         selectedGyroCommand = parsedCommands.first(where: { gyroCommands.contains($0.cmd) })?.cmd
+        // Editing follows cmdString, never a style default. Normalize legacy NULL mixtures.
+        if isAnalogStickSelection, !joystickDoubleTapEnabled {
+            let hasOtherButtons = poolItems.dropFirst().contains {
+                !isTriggerIntervalItem($0) && Self.selectionIdentifier(for: $0.cmd) != "NULL"
+            }
+            setJoystickDoubleTapEnabled(hasOtherButtons)
+        }
 
         if let preferredTab = parsedCommands.first(where: {
             $0.source != .interval && ($0.source != .functional || !gyroCommands.contains($0.cmd))
@@ -3370,10 +3936,23 @@ struct WidgetPickerView: View {
             selectedTab = .shortcuts
         }
 
-        updateTipMessageForCurrentPoolState()
+        synchronizePoolSelections()
     }
 
     private func parseCommands(from cmdString: String) -> [(cmd: String, source: WidgetPoolSource, isTailLocked: Bool, displayText: String?)] {
+        if cmdString.contains("|") {
+            let parts = cmdString.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            let before = parseCommands(from: String(parts[0]))
+            let after = parseCommands(from: String(parts[1])).map { descriptor in
+                var descriptor = descriptor
+                if descriptor.source != .interval, Self.macroDuration(for: descriptor.cmd) == nil {
+                    descriptor.cmd += ".30"
+                    descriptor.displayText = macroDisplayText(for: descriptor.cmd, source: descriptor.source)
+                }
+                return descriptor
+            }
+            return before + [(cmd: "|", source: .interval, isTailLocked: false, displayText: "Release".localized)] + after
+        }
         let normalized = cmdString
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .uppercased()
@@ -3573,6 +4152,7 @@ struct WidgetPickerView: View {
     }
 
     static func intervalDisplayText(for cmd: String) -> String {
+        if cmd == "|" { return "Release".localized }
         guard let milliseconds = triggerIntervalMilliseconds(for: cmd) else { return cmd.lowercased() }
         return "\(milliseconds)ms"
     }
@@ -3756,7 +4336,7 @@ struct FunctionalCollectionButton: View {
     let action: () -> Void
 
     private var labelFontSize: CGFloat {
-        UIDevice.current.userInterfaceIdiom == .phone ? 8 : 12
+        !WidgetPickerView.useTabletLayout ? 8 : 12
     }
 
     private let cornerRadius: CGFloat = PublicUtils.isIPhone ? 16 : 24
@@ -3804,6 +4384,131 @@ struct FunctionalCollectionButton: View {
                 isSelected ? Color.orange.opacity(0.75) : Color.white.opacity(0.76),
                 lineWidth: 1.4
             )
+    }
+}
+
+/// Shared gaming-widget option with the same card treatment as functional controls.
+@available(iOS 13.0, *)
+struct GamingWidgetStyleOptionRow: View {
+    let style: GamingWidgetStyle
+    let isSelected: Bool
+    @Binding var doubleTapEnabled: Bool
+    var showsDoubleTapToggle: Bool = true
+    let action: () -> Void
+
+    private var showsSelectedToggle: Bool { isSelected && showsDoubleTapToggle }
+
+    private let selectionColor = Color(red: 0.13, green: 0.45, blue: 0.52)
+    private var cornerRadius: CGFloat { PublicUtils.isIPhone ? 16 : 24 }
+
+    private var titleKey: String {
+        switch style {
+        case .recessedDpad: return "A D-Pad That Looks Like a D-Pad"
+        case .highlightGrid: return "Highlight Grid"
+        case .minimal: return "Minimal Joystick"
+        case .brokenRing: return "Broken Ring Joystick"
+        case .dark: return "Dark Joystick"
+        case .typeZ: return "typeZ"
+        case .wheel: return "Wheel"
+        }
+    }
+
+    private var descriptionKey: String {
+        switch style {
+        case .recessedDpad: return "Since someone insists a D-Pad has to look like a D-Pad..."
+        case .highlightGrid: return "Highlights the pressed cells. Barely visible at rest. Supports center and touch-point anchoring."
+        case .minimal: return "Full ring with four direction markers. Supports center and touch-point anchoring."
+        case .brokenRing:
+            return showsDoubleTapToggle
+                ? "Four rounded arcs with a center thumb. Supports center and touch-point anchoring."
+                : "Four rounded arcs with a center thumb."
+        case .dark: return "Translucent dark base, gradient arrows and a marked thumb. Center anchor only."
+        case .typeZ: return "Layered rings, directional feedback and a recessed thumb with fixed proportions."
+        case .wheel: return "Transparent rim, four sectors with direction markers and a recessed thumb with highlights. Center anchor only."
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: action) {
+                selectionContent
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainButtonStyle())
+            .accessibility(addTraits: isSelected ? .isSelected : [])
+
+            if showsSelectedToggle {
+                VStack(spacing: 8) {
+                    Text(LocalizationHelper.localizedString(forKey: "Double-tap to press LS/RS"))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(Color.black.opacity(0.70))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .minimumScaleFactor(0.75)
+                    Toggle(isOn: $doubleTapEnabled) {
+                        Text(LocalizationHelper.localizedString(forKey: "Double-tap to press LS/RS"))
+                    }
+                    .labelsHidden()
+                }
+                .frame(width: PublicUtils.isIPhone ? 96 : 116)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(backgroundFill)
+        .overlay(borderOverlay.allowsHitTesting(false))
+        .shadow(color: Color.black.opacity(0.08), radius: 6, x: 0, y: 4)
+    }
+
+    private var selectionContent: some View {
+        HStack(spacing: showsSelectedToggle ? 8 : 16) {
+            Image(uiImage: GamingWidget.standardIllustration(
+                for: style,
+                overallSize: GamingWidget.defaultOverallSize / (18.0 / 35.0),
+                referenceSize: 60
+            ))
+                .resizable()
+                .scaledToFit()
+                .frame(width: showsSelectedToggle ? 64 : 88, height: showsSelectedToggle ? 64 : 88)
+                .background(WidgetPoolBackgroundStyle.gradient.overlay(WidgetPoolBackgroundStyle.cellFill))
+                .cornerRadius(12)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(LocalizationHelper.localizedString(forKey: titleKey))
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .foregroundColor(Color.black.opacity(0.70))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.7)
+                Text(LocalizationHelper.localizedString(forKey: descriptionKey))
+                    .font(.system(size: 15, weight: .medium, design: .rounded))
+                    .foregroundColor(Color.black.opacity(0.56))
+                    .lineLimit(showsSelectedToggle ? 5 : nil)
+                    .minimumScaleFactor(0.75)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !isSelected || !showsDoubleTapToggle {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .foregroundColor(selectionColor)
+                    .font(.system(size: 20, weight: .medium))
+            }
+        }
+    }
+
+    private var backgroundFill: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(
+                LinearGradient(
+                    gradient: Gradient(colors: [Color.white.opacity(0.82), Color.white.opacity(0.58)]),
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+    }
+
+    private var borderOverlay: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .stroke(isSelected ? selectionColor.opacity(0.75) : Color.white.opacity(0.76), lineWidth: 1.4)
     }
 }
 
@@ -4001,16 +4706,7 @@ struct WidgetPoolGridView: View {
 
             ZStack {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            gradient: Gradient(colors: [
-                                Color(red: 0.83, green: 0.90, blue: 0.93),
-                                Color(red: 0.72, green: 0.82, blue: 0.86)
-                            ]),
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(WidgetPoolBackgroundStyle.gradient)
                     .overlay(
                         RoundedRectangle(cornerRadius: 24, style: .continuous)
                             .stroke(Color.white.opacity(0.75), lineWidth: 1.2)
@@ -4101,7 +4797,7 @@ struct WidgetPoolGridView: View {
             ForEach(0..<columns, id: \.self) { column in
                 ForEach(0..<totalRows, id: \.self) { row in
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.white.opacity(0.16))
+                        .fill(WidgetPoolBackgroundStyle.cellFill)
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .stroke(Color.white.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [4, 5]))
@@ -4230,8 +4926,8 @@ struct WidgetPoolGridView: View {
                     .fill(
                         LinearGradient(
                             gradient: Gradient(colors: [
-                                PoolPadHighlightStyle.fillTop,
-                                PoolPadHighlightStyle.fillBottom
+                                item.cmd == "|" ? Color(red: 0.88, green: 0.98, blue: 0.96) : PoolPadHighlightStyle.fillTop,
+                                item.cmd == "|" ? Color(red: 0.73, green: 0.91, blue: 0.88) : PoolPadHighlightStyle.fillBottom
                             ]),
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
@@ -4239,7 +4935,9 @@ struct WidgetPoolGridView: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(PoolPadHighlightStyle.stroke, lineWidth: 1.2)
+                            .stroke(item.cmd == "|"
+                                ? Color(red: 0.18, green: 0.56, blue: 0.52).opacity(0.52)
+                                : PoolPadHighlightStyle.stroke, lineWidth: 1.2)
                     )
                     .overlay(
                         Text(item.displayCmd)

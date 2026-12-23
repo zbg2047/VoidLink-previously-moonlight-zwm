@@ -12,12 +12,15 @@
 @protocol DiscoveryCallback <NSObject>
 
 - (void) updateAllHosts:(NSArray*)hosts;
+// May be called from a discovery worker thread.
+- (void) hostCardContentsDidChange:(TemporaryHost*)host;
 
 @end
 
 @interface DiscoveryManager : NSObject <MDNSCallback>
 
 - (id) initWithHosts:(NSArray*)hosts andCallback:(id<DiscoveryCallback>) callback;
+- (void) ingestEasyTierHost:(TemporaryHost*)host;
 - (void) startDiscovery;
 - (void) stopDiscovery;
 - (void) stopDiscoveryBlocking;

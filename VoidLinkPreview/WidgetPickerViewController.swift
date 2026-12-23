@@ -26,6 +26,7 @@ public final class WidgetPickerViewController: UIViewController {
     public var isEditMode: Bool = false
     public var initialCmdString: String?
     public var initialButtonLabel: String?
+    @nonobjc var initialAdditionalPayload = WidgetAdditionalPayload()
     public var initialShape: String?
     public var tabIdentifiers: [String] = []
     public var initialTabIdentifier: String?
@@ -35,6 +36,18 @@ public final class WidgetPickerViewController: UIViewController {
     public var shortcutPickerTipText: String?
     @objc public var shortcutIdentifier: String?
     public var usesOverlayPresentation: Bool = false
+
+    // MARK: - BEGIN Layout editor onboarding bridge and window adapter
+
+    @nonobjc var onboardingBridge: WidgetPickerOnboardingBridge?
+
+    // SwiftUI may present the create sheet above the picker's own hosting view.
+    @nonobjc var layoutEditorOnboardingWindow: UIWindow? {
+        presentedViewController?.viewIfLoaded?.window ?? viewIfLoaded?.window
+    }
+    // MARK: - END Layout editor onboarding bridge and window adapter
+
+    // MARK: - Normal picker presentation state and SwiftUI hosting
 
     private let presentationState = WidgetPickerPresentationState()
     private var hostingViewController: UIHostingController<WidgetPickerView>?
@@ -49,6 +62,7 @@ public final class WidgetPickerViewController: UIViewController {
             initialCmdString: initialCmdString,
             initialButtonLabel: initialButtonLabel,
             initialShape: initialShape,
+            initialAdditionalPayload: initialAdditionalPayload,
             availableTabs: resolvedTabs(),
             preferredInitialTab: resolvedInitialTab(),
             keyboardPickerMode: keyboardPickerMode,
@@ -57,12 +71,15 @@ public final class WidgetPickerViewController: UIViewController {
             shortcutPickerTipText: shortcutPickerTipText,
             shortcutIdentififier: shortcutIdentifier,
             presentationState: presentationState,
+            onboardingBridge: onboardingBridge,
             onWidgetCreated: { [weak self] payload in
                 guard let self else { return }
                 self.delegate?.widgetPickerViewController(self, didCreateWidget: payload as NSDictionary)
                 self.closeSelf(animated: true)
             },
             onCloseRequested: { [weak self] in
+                // Onboarding probe: report user-requested picker closure.
+                self?.onboardingBridge?.onClosed?()
                 self?.closeSelf(animated: true)
             }
         )
@@ -93,6 +110,19 @@ public final class WidgetPickerViewController: UIViewController {
         navigationController?.setNavigationBarHidden(true, animated: false)
     }
 
+    public override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+
+        #if compiler(>=6.4)
+        if #available(iOS 27.1, *) {
+            let isVerticalBarLeading = traitCollection.verticalBarEdge == .leading
+            if presentationState.isVerticalBarLeading != isVerticalBarLeading {
+                presentationState.isVerticalBarLeading = isVerticalBarLeading
+            }
+        }
+        #endif
+    }
+
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         presentationState.hasHostAppeared = false
@@ -101,6 +131,8 @@ public final class WidgetPickerViewController: UIViewController {
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         presentationState.hasHostAppeared = true
+        // Onboarding probe: report completed native presentation.
+        onboardingBridge?.onOpened?()
     }
 
     public override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
@@ -127,6 +159,8 @@ public final class WidgetPickerViewController: UIViewController {
         guard let initialTabIdentifier else { return nil }
         return WidgetPickerTab(identifier: initialTabIdentifier)
     }
+
+    // MARK: - Native picker presentation and dismissal
 
     public func presentOverFullScreen(from presenter: UIViewController, animated: Bool = true) {
         modalPresentationStyle = .overFullScreen

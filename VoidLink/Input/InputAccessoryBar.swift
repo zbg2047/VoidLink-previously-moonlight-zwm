@@ -271,20 +271,8 @@ private final class InputAccessoryCapsuleButton: UIButton {
     }
 
     private func beginPressSequence() {
-        if (InputAccessoryBar.isFirstTap && GenericUtils.isFirstTappingInputAccessoryBar()) {
-            InputAccessoryBar.isFirstTap = false
-            AlertControllerUtil.showAlert(
-                in: self.parentViewController!,
-                title: LocalizationHelper.localizedString(forKey: "Soft Keyboard Toolbar"),
-                message: LocalizationHelper.localizedString(forKey:"inputAccessoryBarTip"),
-                withCancel: false,
-                buttonTitle: LocalizationHelper.localizedString(forKey: "Got it!"),
-                countdown: 6,
-                completion: {
-                })
-            return
-        }
-        
+        TipDialogCoordinator.probeStream(.softKeyboardToolbar, in: StreamFrameViewController.sharedInstance())
+
         isLogicallyPressed = isTapToToggleMode ? !isLogicallyPressed : true
         if isTapToToggleMode {
             activeAnimator?.stopAnimation(true)
@@ -502,7 +490,6 @@ private final class InputAccessoryBarItemView: UIView {
 @objc
 final class InputAccessoryBar: UIView, UIScrollViewDelegate, WidgetPickerViewControllerDelegate {
     private static weak var detachedOverlayBar: InputAccessoryBar?
-    static var isFirstTap = true
     
     @objc weak var delegate: InputAccessoryBarDelegate?
 
@@ -564,6 +551,13 @@ final class InputAccessoryBar: UIView, UIScrollViewDelegate, WidgetPickerViewCon
     func setSelectedItemIndexes(_ indexes: NSIndexSet) {
         selectedIndexes = indexes as IndexSet
         syncSelectionState()
+    }
+
+    /// Distance from the bar's top to the top of its buttons. The bar's background is clear, so this is where it
+    /// visibly starts.
+    @objc var visibleContentTopInset: CGFloat {
+        let boundsHeight = bounds.height > 0 ? bounds.height : InputAccessoryBarMetrics.barHeight
+        return max(round((boundsHeight - InputAccessoryBarMetrics.sideButtonSize) * 0.5), 0)
     }
 
     override func layoutSubviews() {

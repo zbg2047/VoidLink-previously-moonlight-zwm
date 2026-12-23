@@ -11,21 +11,25 @@
 
 #import "StreamView.h"
 #include <Limelight.h>
-#import "DataManager.h"
-#import "TemporarySettings.h"
+#import "AppDelegate.h"
+#import "TemporaryHost.h"
+#import "TemporaryApp.h"
 #import "Plot.h"
 #import "ControllerSupport.h"
 #import "KeyboardSupport.h"
 #import "VoidLink-Swift.h"
 #import "NativeTouchPointer.h"
+#if !TARGET_OS_TV
 #import "NativeTouchHandler.h"
 #import "PureNativeTouchHandler.h"
 #import "RelativeTouchHandler.h"
 #import "AbsoluteTouchHandler.h"
-#import "KeyboardInputField.h"
 #import "CustomTapGestureRecognizer.h"
+#endif
+#import "KeyboardInputField.h"
 #import "LocalizationHelper.h"
 #import "StreamFrameViewController.h"
+#import "SceneDelegate.h"
 
 
 #if TARGET_OS_TV
@@ -34,6 +38,10 @@
 @interface StreamView() <X1KitMouseDelegate, UITextFieldDelegate, UIPointerInteractionDelegate, InputAccessoryBarDelegate>
 #endif
 @property (weak, nonatomic) StreamFrameViewController* streamFrameVC;
+#if !TARGET_OS_TV
+@property (nonatomic) NSUInteger onboardingProfileReloadGeneration;
+#endif
+@property (assign, atomic, readwrite) StreamInputGeometry inputGeometry;
 @end
 
 
@@ -49,11 +57,14 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     KeyboardInputField* keyInputField;
     BOOL isInputingText;
     bool dockedKeyboardActionDetected;
+#if TARGET_OS_TV
+    BOOL tvOSRemoteTextInputLoopActive;
+    UILabel* tvOSRemoteTextInputTip;
+#endif
     
     bool isPencilHovering;
     NSMutableSet* keysDown;
-    float streamAspectRatio;
-    
+
     // iOS 13.4 mouse support
     NSInteger lastMouseButtonMask;
     float lastMouseX;
@@ -75,21 +86,66 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     BOOL hasUserInteracted;
 
     NSDictionary<NSString *, NSNumber *> *dictCodes;
+#if !TARGET_OS_TV
     CustomTapGestureRecognizer *keyboardToggleRecognizer;
+#endif
     UIPanGestureRecognizer *discreteMouseWheelRecognizer;
     UIPanGestureRecognizer *continuousMouseWheelRecognizer;
-#if defined(__IPHONE_16_1) || defined(__TVOS_16_1)
+#if !TARGET_OS_TV && (defined(__IPHONE_16_1) || defined(__TVOS_16_1))
     UIHoverGestureRecognizer *stylusHoverRecognizer;
 #endif
     CGFloat designatedSoftKeyboardHeight;
     bool keyboardHeightDesignatedForLandscape;
     CGFloat HeightViewLiftedTo;
+    BOOL keyboardLiftedByCursorMode; // the soft keyboard is open in touchpad Zoom mode, placed around the cursor
+    CGRect cursorKeyboardFrame; // latest keyboard end frame (screen coordinates) seen in that mode
     UILabel* keyboardToggleTip;
     
     UIKeyModifierFlags comboKeyModifierFlags;
     
     WidgetSizeTransition _widgetSizeTransition;
     OSCProfilesManager* oscProfileMan;
+    NSDictionary<NSNumber *, NSNumber *> *_embeddedWidgetSequences;
+    BOOL _prefersSpecializedIPhonePortraitDefaultLayout;
+    BOOL _usingSpecializedIPhonePortraitDefaultLayout;
+    OSCLayoutOrientation _loadedWidgetLayoutOrientation;
+    NSString *_loadedWidgetProfileName;
+    OSCProfile *_bundledSpecializedIPhonePortraitDefaultLayout;
+}
+
+@synthesize streamAspectRatio = _streamAspectRatio;
+
+- (void)updateInputGeometry {
+    StreamInputGeometry geometry = StreamInputGeometryMake(self.bounds, _streamAspectRatio);
+    StreamInputGeometry previous = self.inputGeometry;
+    if (!CGRectEqualToRect(geometry.bounds, previous.bounds) ||
+        !CGRectEqualToRect(geometry.videoRect, previous.videoRect)) {
+        self.inputGeometry = geometry;
+    }
+}
+
+- (void)setStreamAspectRatio:(CGFloat)aspectRatio {
+    if (!(aspectRatio > 0) || !isfinite(aspectRatio)) return;
+    _streamAspectRatio = aspectRatio;
+    [self updateInputGeometry];
+#if !TARGET_OS_TV
+    self.pencilHandler.streamAspectRatio = aspectRatio;
+#endif
+}
+
+- (void)setBounds:(CGRect)bounds {
+    [super setBounds:bounds];
+    [self updateInputGeometry];
+}
+
+- (void)setFrame:(CGRect)frame {
+    [super setFrame:frame];
+    [self updateInputGeometry];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self updateInputGeometry];
 }
 
 - (void) setupStreamViewWithControllerSupport:(ControllerSupport*)controllerSupport
@@ -98,25 +154,30 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
              gameProfile:(OSCProfile* )profile
  streamFrameTopLayerView:(UIView* )topLayerView{
     if(!self.streamFrameVC) self.streamFrameVC = (StreamFrameViewController* )[PublicUtils parentViewControllerForView:self];
+
+#if TARGET_OS_TV
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:VoidLinkTvOSRemoteMenuTappedNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:VoidLinkTvOSRemotePlayPauseTappedNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(tvOSRemoteMenuTapped:) name:VoidLinkTvOSRemoteMenuTappedNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(tvOSRemotePlayPauseTapped:) name:VoidLinkTvOSRemotePlayPauseTappedNotification object:nil];
+#endif
     
     self->comboKeyModifierFlags = (UIKeyModifierControl|UIKeyModifierAlternate|UIKeyModifierShift);
 
     self->_streamFrameTopLayerView = topLayerView;
     self->_interactionDelegate = interactionDelegate;
-    self->streamAspectRatio = (float)streamConfig.width / (float)streamConfig.height;
-    self.streamAspectRatio = self->streamAspectRatio;
-    _widgetSizeTransition = keepWidgetSize;
+    // A settings/viewport reconfiguration must not restore the pre-resolution-change ratio.
+    if (!(self.streamAspectRatio > 0)) {
+        self.streamAspectRatio = (CGFloat)streamConfig.width / (CGFloat)streamConfig.height;
+    }
+    _widgetSizeTransition = WidgetSizeTransitionKeepWidgetSize;
     
     settings = [[[DataManager alloc] init] getSettings];
     
     localMousePointerMode = streamConfig.localMousePointerMode;
     
     keysDown = [[NSMutableSet alloc] init];
-    keyInputField = [[KeyboardInputField alloc] initWithFrame:CGRectZero];
-    [keyInputField setKeyboardType:UIKeyboardTypeDefault];
-    [keyInputField setAutocorrectionType:UITextAutocorrectionTypeNo];
-    [keyInputField setAutocapitalizationType:UITextAutocapitalizationTypeNone];
-    [keyInputField setSpellCheckingType:UITextSpellCheckingTypeNo];
+    keyInputField = [IMEHelper makeInputField];
     [self addSubview:keyInputField];
     
     isInputingText = false;
@@ -133,17 +194,16 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     keyboardToggleTip.layer.cornerRadius = 10;
     keyboardToggleTip.clipsToBounds = true;
     
-    designatedSoftKeyboardHeight = settings.softKeyboardHeight * PublicUtils.screenHeight;
+    designatedSoftKeyboardHeight = settings.softKeyboardHeight * [PublicUtils screenForView:self].bounds.size.height;
     keyboardHeightDesignatedForLandscape = designatedSoftKeyboardHeight != 0;
     
-    // if(touchMode == NativeTouchOnly) [self addGestureRecognizer:keyboardToggleRecognizer]; //keep legacy approach in pure native mode
+    // if(touchMode == TouchModeNativeOnly) [self addGestureRecognizer:keyboardToggleRecognizer]; //keep legacy approach in pure native mode
     // else [self->streamFrameTopLayerView addGestureRecognizer:keyboardToggleRecognizer]; //add to the superview in other modes
     
     // [self->streamFrameTopLayerView addGestureRecognizer:keyboardToggleRecognizer]; //add to the superview in other modes
     
 #if TARGET_OS_TV
-    // tvOS requires RelativeTouchHandler to manage Apple Remote input
-    self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
+    self->touchHandler = nil;
 #else
     
     PencilHandler.shared = [[PencilHandler alloc] initWithStreamView:self settings:settings];
@@ -157,13 +217,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     // OnScreenControls.shared = _onScreenControls;
     /*
     // here we pass the tap recognizer to the onscreencontrols obj
-    if (touchMode == RelativeTouch){
+    if (touchMode == TouchModeRelative){
         RelativeTouchHandler* relativeTouchHandler = (RelativeTouchHandler*) touchHandler;
         onScreenControls.mouseRightClickTapRecognizer = relativeTouchHandler.mouseRightClickTapRecognizer;
     } */
     
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
-    if (touchMode != RelativeTouch && touchMode != NativeTouch ) {
+    if (touchMode != TouchModeRelative && touchMode != TouchModeNative ) {
         Log(LOG_I, @"On-screen controls disabled in non-relative touch mode");
         [_onScreenControls setLevel:OnScreenControlsLevelOff];
         
@@ -171,7 +231,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [OnScreenControls.touchesCapturedByOnScreenControls removeAllObjects]; // reset the attribute to nil
         
         /*
-        if(touchMode == NativeTouch){
+        if(touchMode == TouchModeNative){
             NativeTouchHandler* nativeTouchHandler = (NativeTouchHandler* )touchHandler;
             nativeTouchHandler.touchesCapturedByOnScreenButtons = onScreenControls.touchesCapturedByOnScreenButtons;
             touchHandler = nativeTouchHandler;
@@ -231,27 +291,36 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)updateTouchHandlerWithProfile:(OSCProfile* )profile{
+#if TARGET_OS_TV
+    touchMode = TouchModeDisabled;
+    self->touchHandler = nil;
+    sessionTouchHandler = nil;
+    (void)profile;
+#else
+    if ([sessionTouchHandler isKindOfClass:[RelativeTouchHandler class]]) {
+        [(RelativeTouchHandler*)sessionTouchHandler reset];
+    }
     touchMode = profile.touchMode;
     switch (touchMode) {
-        case NativeTouch:
+        case TouchModeNative:
             keyboardToggleRecognizer.immediateTriggering = false;
             self->touchHandler = [[NativeTouchHandler alloc] initWithView:self settings:settings profile:profile];
             [(NativeTouchHandler* )touchHandler setAllowSingleTouchEnabled:!_streamFrameVC.singleTouchDisabled];
             break;
-        case NativeTouchOnly:
+        case TouchModeNativeOnly:
             keyboardToggleRecognizer.immediateTriggering = false;
             self->touchHandler = [[PureNativeTouchHandler alloc] initWithView:self settings:settings profile:profile];
             break;
-        case RelativeTouch:
+        case TouchModeRelative:
             self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self andSettings:settings];
             keyboardToggleRecognizer.immediateTriggering = false;
             // if(settings.onscreenControls.intValue == OnScreenControlsLevelCustom) keyboardToggleRecognizer.numberOfTouchesRequired = 3; //deprecated: fixing keyboard taps to 3, in order to invoke OSC rebase in stream view by 4-finger tap.
             break;
-        case AbsoluteTouch:
+        case TouchModeAbsolute:
             self->touchHandler = [[AbsoluteTouchHandler alloc] initWithView:self andSettings:settings];
             keyboardToggleRecognizer.immediateTriggering = true; //triggers signal in touchesBegan callback stage
             break;
-        case TouchDisabled:
+        case TouchModeDisabled:
             self->touchHandler = nil;
             keyboardToggleRecognizer.immediateTriggering = false;
             break;
@@ -260,9 +329,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
     sessionTouchHandler = touchHandler;
     if(_streamFrameVC.touchDisabled) touchHandler = nil;
+#endif
 }
 
 - (void)refreshKeyboardToggleRecognizer:(uint8_t)numberOfTouches{
+#if TARGET_OS_TV
+    (void)numberOfTouches;
+#else
     [self->_streamFrameTopLayerView removeGestureRecognizer:keyboardToggleRecognizer];
     keyboardToggleRecognizer = [[CustomTapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleKeyboard)];
     keyboardToggleRecognizer.numberOfTouchesRequired = numberOfTouches; //will be changed accordinly by touch modes.
@@ -271,12 +344,109 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     keyboardToggleRecognizer.delaysTouchesEnded = NO;
     [self->_streamFrameTopLayerView addGestureRecognizer:keyboardToggleRecognizer];
     keyboardToggleRecognizer.touchCapturingView = self;
+#endif
 }
 
+// Touchpad mode with Pinch Gesture set to Zoom opens the keyboard where the cursor is: it opens immediately and,
+// instead of moving the stream view's frame, the zoom handler pans the (possibly zoomed) view so the cursor stays
+// centered in the area above the keyboard.
+- (BOOL)cursorKeyboardModeActive {
+#if TARGET_OS_TV
+    return NO;
+#else
+    return touchMode == TouchModeRelative && settings.trackpadGestureMode.integerValue == TrackpadGestureModeZoomViewport
+        && [self.superview isKindOfClass:[UIScrollView class]];
+#endif
+}
+
+#if !TARGET_OS_TV
+- (void)updateCursorKeyboardOcclusionWithNotification:(NSNotification *)notification {
+    cursorKeyboardFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    [self updateCursorKeyboardOcclusion];
+}
+
+// Distance from the scroll view's bottom to the top of the soft keyboard toolbar's buttons, measured where the bar
+// actually is on screen, or 0 if it can't be measured (no toolbar, or not moved into place yet). The reported keyboard
+// frame isn't enough on its own: on iPadOS it starts above the toolbar, which left a gap above the bar.
+- (CGFloat)measuredKeyboardToolbarOcclusionIn:(UIView *)container scrollFrame:(CGRect)scrollFrame {
+    if (@available(iOS 13.0, *)) {
+        UIView* accessoryView = keyInputField.inputAccessoryView;
+        if (![accessoryView isKindOfClass:[InputAccessoryBar class]] || !accessoryView.window) return 0;
+        InputAccessoryBar* bar = (InputAccessoryBar*)accessoryView;
+        CGRect barInContainer = [bar convertRect:bar.bounds toCoordinateSpace:container];
+        CGFloat visibleTop = CGRectGetMinY(barInContainer) + bar.visibleContentTopInset;
+        if (visibleTop <= CGRectGetMinY(scrollFrame) || visibleTop >= CGRectGetMaxY(scrollFrame) - 1) return 0;
+        return CGRectGetMaxY(scrollFrame) - visibleTop;
+    }
+    return 0;
+}
+
+- (void)updateCursorKeyboardOcclusion {
+    UIScrollView* scrollView = (UIScrollView*)self.superview;
+    UIView* container = scrollView.superview;
+    CGRect keyboardFrame = cursorKeyboardFrame;
+    CGFloat occlusion = 0;
+    if (container && !CGRectIsEmpty(keyboardFrame)) {
+        UIScreen* screen = [PublicUtils screenForView:self];
+        CGRect keyboardInContainer = [screen.coordinateSpace convertRect:keyboardFrame toCoordinateSpace:container];
+        CGRect scrollFrame = scrollView.frame;
+        if (CGRectIntersectsRect(keyboardInContainer, scrollFrame)) {
+            occlusion = CGRectGetMaxY(scrollFrame) - MAX(CGRectGetMinY(keyboardInContainer), CGRectGetMinY(scrollFrame));
+        }
+        // Honor the user's designated landscape keyboard height (Others > Soft Keyboard Height), which exists because
+        // iOS doesn't always report the real keyboard height.
+        BOOL useDesignatedKeyboardHeight = keyboardHeightDesignatedForLandscape;
+        if (@available(iOS 13.0, *)) useDesignatedKeyboardHeight = useDesignatedKeyboardHeight && PublicUtils.isLandscape;
+        if (occlusion > 0 && useDesignatedKeyboardHeight) {
+            CGFloat toolbarHeight = settings.showKeyboardToolbar ? GenericUtils.inputAccessoryBarHeight : 0;
+            occlusion = MAX(occlusion, designatedSoftKeyboardHeight + toolbarHeight);
+        }
+        CGFloat toolbarOcclusion = occlusion > 0 ? [self measuredKeyboardToolbarOcclusionIn:container scrollFrame:scrollFrame] : 0;
+        if (toolbarOcclusion > 0) occlusion = toolbarOcclusion; // flush with the toolbar's buttons
+        // small margin so the bottom of the video isn't tucked under the keyboard bar's edge
+        else if (occlusion > 0) occlusion += 8;
+        occlusion = MIN(MAX(occlusion, 0), CGRectGetHeight(scrollFrame) * 0.85);
+    }
+    [RelativeTouchGestureHandler updateKeyboardOcclusion:occlusion];
+}
+#endif
+
 - (void)keyboardWillShow:(NSNotification *)notification{
+#if TARGET_OS_TV
+    (void)notification;
+#else
+    // Keyboard notifications are process-wide. Only our active text field may
+    // lift the stream; scene/rotation notifications can otherwise enter the
+    // legacy fallback with no tap position and move the whole view offscreen.
+    NSNumber *localKeyboard = notification.userInfo[UIKeyboardIsLocalUserInfoKey];
+    if (!keyInputField.isFirstResponder || !self.window || keyInputField.window != self.window ||
+        (localKeyboard && !localKeyboard.boolValue)) {
+        NSLog(@"[StreamKeyboard] ignored show: ownResponder=%d sameWindow=%d local=%@ frame=%@",
+              keyInputField.isFirstResponder, keyInputField.window == self.window,
+              localKeyboard, NSStringFromCGRect([notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue]));
+        return;
+    }
     // NSLog(@"keyboard will show markmark %f", CACurrentMediaTime());
     dockedKeyboardActionDetected = true;
     NSLog(@"keyboard will show markmark %d", isInputingText);
+    
+    // Also called for keyboard frame changes; only handle our own input field while it's active.
+    if([self cursorKeyboardModeActive] && keyInputField.isFirstResponder){
+        BOOL justOpened = !keyboardLiftedByCursorMode;
+        keyboardLiftedByCursorMode = YES;
+        isInputingText = true;
+        [self updateCursorKeyboardOcclusionWithNotification:notification];
+        // the toolbar is moved into place during this notification; measure it once it has been
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if(self->keyboardLiftedByCursorMode && self->keyInputField.isFirstResponder) [self updateCursorKeyboardOcclusion];
+        });
+        if(justOpened){
+            [self refreshKeyboardToggleRecognizer:settings.keyboardToggleFingers.intValue];
+            if(keyboardToggleTip.superview && !keyboardToggleTip.hidden) [OnScreenWidgetView restoreFromTemporaryHideAll];
+            [keyboardToggleTip removeFromSuperview];
+        }
+        return;
+    }
 
     if(settings.liftStreamViewForKeyboard && !isInputingText){
         isInputingText = true;
@@ -284,7 +454,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         NSDictionary *userInfo = notification.userInfo;
         // Get the keyboard size from the notification
         CGRect keyboardFrame = [userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-        CGFloat screenHeight = PublicUtils.screenHeight;
+        CGFloat screenHeight = [PublicUtils screenForView:self].bounds.size.height;
+        designatedSoftKeyboardHeight = settings.softKeyboardHeight * screenHeight;
         CGFloat totalKeyboardHeight = keyboardFrame.size.height;
         CGFloat toolbarHeight = settings.showKeyboardToolbar ? GenericUtils.inputAccessoryBarHeight : 0;
         
@@ -312,9 +483,15 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             totalKeyboardHeight = useDesignatedKeyboardHeight ? designatedSoftKeyboardHeight+toolbarHeight : totalKeyboardHeight;
         }
         
-        HeightViewLiftedTo = totalKeyboardHeight - keyboardToggleRecognizer.lowestTouchPointHeight + PublicUtils.screenHeight * (useDesignatedKeyboardHeight ? 0.1 : 0.15); // lift the StreamView to the height of lowest touch point of multi-finger tap gesture, while reserving the view of 1/10 screen height for remote typing.
+        HeightViewLiftedTo = totalKeyboardHeight - keyboardToggleRecognizer.lowestTouchPointHeight + [PublicUtils screenForView:self].bounds.size.height * (useDesignatedKeyboardHeight ? 0.1 : 0.15); // lift the StreamView to the height of lowest touch point of multi-finger tap gesture, while reserving the view of 1/10 screen height for remote typing.
         if(HeightViewLiftedTo < 0) HeightViewLiftedTo = 0;  // set HeightViewLiftedTo to 0 if it is high enough and not going to be covered by keyboard.
+        // The original frame may have been recorded before a rotation. Capture
+        // this session's current frame so hiding the keyboard restores it exactly.
+        _originalFrame = self.frame;
         CGRect liftedStreamFrame = self.frame;
+        NSLog(@"[StreamKeyboard] lifting: keyboard=%@ height=%.3f toolbar=%.3f tap=%.3f lift=%.3f original=%@",
+              NSStringFromCGRect(keyboardFrame), totalKeyboardHeight, toolbarHeight,
+              keyboardToggleRecognizer.lowestTouchPointHeight, HeightViewLiftedTo, NSStringFromCGRect(self.frame));
         liftedStreamFrame.origin.y -= HeightViewLiftedTo;
         self.frame = liftedStreamFrame;
         
@@ -326,18 +503,31 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [keyboardToggleTip removeFromSuperview];
     }
     NSLog(@"keyboard will show %f", CACurrentMediaTime());
+#endif
+}
+
+- (void)keyboardDidChangeFrame{
+#if !TARGET_OS_TV
+    // re-measure with the keyboard and toolbar at rest (after opening or changing height)
+    if(keyboardLiftedByCursorMode && keyInputField.isFirstResponder) [self updateCursorKeyboardOcclusion];
+#endif
 }
 
 - (void)handleNonStandardKeyboard:(NSNotification *)notification{
+#if !TARGET_OS_TV
+    // keyboard height changes (predictive bar, keyboard switch) while open in cursor mode
+    if(keyboardLiftedByCursorMode && keyInputField.isFirstResponder) [self updateCursorKeyboardOcclusionWithNotification:notification];
+#endif
     dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC));
     dispatch_after(delayTime, dispatch_get_main_queue(), ^{// Code to execute after the delay
         if(!self->dockedKeyboardActionDetected){
             if(self->keyboardToggleTip.superview && !self->keyboardToggleTip.hidden) [OnScreenWidgetView restoreFromTemporaryHideAll];
-            [self->keyboardToggleTip removeFromSuperview];
             if(!self->isInputingText) [self keyboardWillHide];
             [self refreshKeyboardToggleRecognizer:self->settings.keyboardToggleFingers.intValue];
             self->dockedKeyboardActionDetected = false;
+            // [self->_streamFrameVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
         }
+        [self->keyboardToggleTip removeFromSuperview];
         return;
     });
 
@@ -378,6 +568,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 // this method also deals with recovering streamview when local keyboard is turned off
 - (void)keyboardWillHide{
+#if TARGET_OS_TV
+    return;
+#else
     if (@available(iOS 13.0, *)) {
         InputAccessoryBar* bar = (InputAccessoryBar* ) keyInputField.inputAccessoryView;
         if(bar) [bar releasePressedKeys];
@@ -387,16 +580,24 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     // NSLog(@"keyboard will hide markmark %f", CACurrentMediaTime());
 
     keyboardToggleRecognizer.numberOfTouchesRequired = settings.keyboardToggleFingers.intValue; // reset this number
-    if(isInputingText){
+    if(keyboardLiftedByCursorMode){
+        // the stream view's frame was never moved in this mode; give the full viewport back to the zoom handler
+        keyboardLiftedByCursorMode = NO;
+        isInputingText = NO;
+        [RelativeTouchGestureHandler updateKeyboardOcclusion:0];
+    }
+    else if(isInputingText){
         self.frame = _originalFrame;
         
         // Also restore Metal video view if using Metal rendering backend
         [self liftMetalVideoViewIfNeeded:0];
         
         isInputingText = NO;
-        
-        [keyInputField removeFromSuperview];
     }
+    
+    [keyInputField resignFirstResponder];
+    [keyInputField removeFromSuperview];
+#endif
 }
 
 - (void)liftMetalVideoViewIfNeeded:(CGFloat)liftHeight {
@@ -435,6 +636,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 -(void)readyToBringUpSoftKeyboardByToolbox{
+    // The cursor is already where the user wants to type: open right away, the view is lifted around the cursor.
+    if([self cursorKeyboardModeActive]){
+        if(!isInputingText) [self toggleKeyboard];
+        return;
+    }
     NSLog(@"change num of fingers required");
     [self refreshKeyboardToggleRecognizer:1];
     keyboardToggleTip.translatesAutoresizingMaskIntoConstraints = NO;
@@ -452,9 +658,82 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
         // reserve height for navigation bar
     ]];
-
 }
 
+#if TARGET_OS_TV
+
+- (void)remoteTextInputForTvOS {
+    if(PublicUtils.isTVOS){
+        if(tvOSRemoteTextInputLoopActive) return;
+        
+        [GamepadNavigationIllustrationHud setTvOSSystemTextInputActive:YES];
+        
+        keyInputField.placeholder = [LocalizationHelper localizedStringForKey:@"tvOSRemoteTextInputPlaceholder"];
+        keyInputField.accessibilityIdentifier = @"streamRemoteTextField";
+        keyInputField.inputView.hidden = true;
+        if (!tvOSRemoteTextInputTip) {
+            tvOSRemoteTextInputTip = [[UILabel alloc] init];
+            tvOSRemoteTextInputTip.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.5];
+            tvOSRemoteTextInputTip.font = [UIFont systemFontOfSize:36];
+            tvOSRemoteTextInputTip.textAlignment = NSTextAlignmentCenter;
+            tvOSRemoteTextInputTip.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.9];
+            tvOSRemoteTextInputTip.numberOfLines = 1;
+            tvOSRemoteTextInputTip.layer.cornerRadius = 10;
+            tvOSRemoteTextInputTip.clipsToBounds = YES;
+            tvOSRemoteTextInputTip.translatesAutoresizingMaskIntoConstraints = NO;
+        }
+        tvOSRemoteTextInputTip.text = [LocalizationHelper localizedStringForKey:@"tvOSRemoteTextInputTip"];
+        if (!tvOSRemoteTextInputTip.superview) {
+            [self addSubview:tvOSRemoteTextInputTip];
+            [NSLayoutConstraint activateConstraints:@[
+                [tvOSRemoteTextInputTip.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16],
+                [tvOSRemoteTextInputTip.topAnchor constraintEqualToAnchor:self.topAnchor constant:16],
+                [tvOSRemoteTextInputTip.heightAnchor constraintEqualToConstant:64],
+            ]];
+        }
+        tvOSRemoteTextInputLoopActive = YES;
+        [self restartTVOSTextInputSession];
+    }
+}
+
+- (void)restartTVOSTextInputSession {
+    [self addSubview:keyInputField];
+    keyInputField.delegate = self;
+    keyInputField.text = @"";
+    [keyInputField becomeFirstResponder];
+    [keyInputField removeTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
+    [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
+    [keyInputField.undoManager disableUndoRegistration];
+}
+
+- (void)tvOSRemoteMenuTapped:(NSNotification *)notification {
+    NSLog(@"StreamView received Menu tap");
+    [keyInputField resignFirstResponder];
+    [keyInputField removeFromSuperview];
+    LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+        if(self->tvOSRemoteTextInputLoopActive) [self restartTVOSTextInputSession];
+    });
+}
+
+- (void)tvOSRemotePlayPauseTapped:(NSNotification *)notification {
+    NSLog(@"StreamView received Play/Pause tap");
+    tvOSRemoteTextInputLoopActive = NO;
+    [GamepadNavigationIllustrationHud setTvOSSystemTextInputActive:NO];
+    [keyInputField resignFirstResponder];
+    [keyInputField removeFromSuperview];
+    [tvOSRemoteTextInputTip removeFromSuperview];
+}
+
+#endif
+
+
+// Floating keyboard button: closes the keyboard if it's open, otherwise opens it like the other keyboard buttons.
+- (void)toggleSoftKeyboardFromButton{
+    if(isInputingText) [self toggleKeyboard];
+    else [self readyToBringUpSoftKeyboardByToolbox];
+}
 
 - (void)toggleKeyboard{
     // NSLog(@"toggleKeyboard markmark, %d", isInputingText);
@@ -463,13 +742,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [keyInputField resignFirstResponder];
         if(self->keyboardToggleTip.superview && !self->keyboardToggleTip.hidden) [OnScreenWidgetView restoreFromTemporaryHideAll];
         [keyboardToggleTip removeFromSuperview];
-        [OnScreenWidgetView restoreFromTemporaryHideAll];
+        // [OnScreenWidgetView restoreFromTemporaryHideAll];
     } else {
         Log(LOG_D, @"Opening the keyboard");
         [self addSubview:keyInputField];
         // Prepare the textbox used to capture keyboard events.
         keyInputField.delegate = self;
-        keyInputField.text = @"0";
+        [IMEHelper resetTextField:keyInputField];
     #if !TARGET_OS_TV
     // Prepare the toolbar above the keyboard for more options
         if(settings.showKeyboardToolbar){
@@ -608,21 +887,52 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 
 - (void) clearOnScreenWidgets{
+    [OnScreenWidgetView resetFoldedDefaultLayoutInCanvas:self.streamFrameVC.widgetCanvasView];
     OnScreenWidgetView.isTweakingHighlight = false;
     [OnScreenWidgetView clearMappings];
-    for (UIView *subview in self->_streamFrameTopLayerView.subviews) {
-        // 检查子视图是否是特定类型的实例
-        if ([subview isKindOfClass:[OnScreenWidgetView class]]) {
-            // 如果是，就添加到将要被移除的数组中
-            [subview removeFromSuperview];
+    self->_loadedWidgetProfileName = nil;
+    NSMutableArray<UIView *> *containers = [NSMutableArray arrayWithObject:self->_streamFrameTopLayerView];
+    if (self.streamFrameVC.widgetCanvasView) [containers addObject:self.streamFrameVC.widgetCanvasView];
+    if (self.streamFrameVC.embeddedWidgetCanvasView) [containers addObject:self.streamFrameVC.embeddedWidgetCanvasView];
+    for (UIView *container in containers) {
+        for (UIView *subview in container.subviews) {
+            if ([subview isKindOfClass:[OnScreenWidgetView class]]) {
+                [subview removeFromSuperview];
+            }
         }
     }
+    [self.streamFrameVC removeEmbeddedWidgetCanvas];
+}
+
+- (BOOL)prefersSpecializedIPhonePortraitDefaultLayoutForProfile:(OSCProfile *)profile viewportSize:(CGSize)size {
+#if TARGET_OS_TV
+    return NO;
+#else
+    return size.height > size.width && PublicUtils.isIPhone && !PublicUtils.isFoldableRAMCached &&
+        ([profile.name isEqualToString:@"Default"] || profile.embedWithDefaultLayout);
+#endif
+}
+
+- (BOOL)needsWidgetLayoutReloadForViewportSize:(CGSize)size {
+    if (OnScreenWidgetView.editMode || !_loadedWidgetProfileName || size.width <= 0 || size.height <= 0) return NO;
+    OSCProfile *profile = [oscProfileMan getSelectedProfile];
+    if (![profile.name isEqualToString:_loadedWidgetProfileName]) return NO;
+    // Compare the requested template, even if the bundled template was unavailable.
+    // An embedded profile's authored orientation can differ from the viewport.
+    if (_prefersSpecializedIPhonePortraitDefaultLayout != [self prefersSpecializedIPhonePortraitDefaultLayoutForProfile:profile viewportSize:size]) return YES;
+    OSCLayoutOrientation orientation = size.width >= size.height ? OSCLayoutOrientationLandscape : OSCLayoutOrientationPortrait;
+    return [OSCProfilesManager usesIndependentStreamingLayoutsForProfile:profile] &&
+        orientation != _loadedWidgetLayoutOrientation;
 }
 
 - (CGPoint)denormalizeWidgetPosition:(CGPoint)position {
+    return [self denormalizeWidgetPosition:position inCanvas:self.streamFrameVC.widgetCanvasView ?: _streamFrameTopLayerView];
+}
+
+- (CGPoint)denormalizeWidgetPosition:(CGPoint)position inCanvas:(UIView *)canvas {
     if(position.x < 2.01 && position.y < 2.01){
-        position.x = position.x * _streamFrameTopLayerView.bounds.size.width;
-        position.y = position.y * _streamFrameTopLayerView.bounds.size.height;
+        position.x = position.x * canvas.bounds.size.width;
+        position.y = position.y * canvas.bounds.size.height;
     }
     else{
         NSLog(@"invalid coords");
@@ -631,8 +941,14 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (WidgetSizeReference)getCurrentWidgetSizeReference{
-    if(_widgetSizeTransition == keepWidgetSize) return longSide;
-    else if(_widgetSizeTransition == transitionWithOrientation) return self.bounds.size.width > self.bounds.size.height ? longSide : shortSide;
+    return [self widgetSizeReferenceForCanvas:self.streamFrameVC.widgetCanvasView ?: _streamFrameTopLayerView];
+}
+
+- (WidgetSizeReference)widgetSizeReferenceForCanvas:(UIView *)canvas {
+    if(_widgetSizeTransition == WidgetSizeTransitionKeepWidgetSize) return longSide;
+    else if(_widgetSizeTransition == WidgetSizeTransitionTransitionWithOrientation) {
+        return canvas.bounds.size.width > canvas.bounds.size.height ? longSide : shortSide;
+    }
     else return longSide;
 }
 
@@ -656,32 +972,84 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         if(widget.relocatedDuringStreaming) [relocatedWidgetSequences addObject:@(widget.sequence)];
         if(!hasFolderStateChanged) hasFolderStateChanged = widget.folded != widget.persistedFolded;
     }
-        
+    
+    UIView *canvas = self.streamFrameVC.widgetCanvasView ?: self->_streamFrameTopLayerView;
+    oscProfileMan = [OSCProfilesManager sharedManager:canvas.bounds];
+    OSCProfile *newProfile = [oscProfileMan getSelectedProfile];
+    
+    bool isDefaultProfile = [newProfile.name isEqualToString:@"Default"];
+    // Runtime portrait template identifiers must never overwrite the saved iPhone Default.
+    BOOL preserveDefaultWidgetStates = isDefaultProfile && _usingSpecializedIPhonePortraitDefaultLayout;
+    BOOL usingSecondaryLayout = [OSCProfilesManager hasIndependentLayoutsForProfile:newProfile] &&
+        _loadedWidgetLayoutOrientation != OSCLayoutOrientationUnspecified &&
+        _loadedWidgetLayoutOrientation != newProfile.layoutOrientation;
+    NSMutableArray<NSData *> *layoutStates = usingSecondaryLayout ? newProfile.secondaryButtonStatesEncoded : newProfile.buttonStatesEncoded;
+    if(isDefaultProfile) {
+        [relocatedWidgetSequences removeAllObjects];
+    }
+    
     if(relocatedWidgetSequences.count == 0 && !hasFolderStateChanged && !OnScreenWidgetView.profileChangedDuringStreaming) return;
     NSLog(@"relocatedWidgetSequences.count %lu, hasFolderStateChanged %d    %F", relocatedWidgetSequences.count, hasFolderStateChanged, CACurrentMediaTime());
     
-    oscProfileMan = [OSCProfilesManager sharedManager:self->_streamFrameTopLayerView.bounds];
-    OSCProfile *newProfile = [oscProfileMan getSelectedProfile];
-    
-    for (NSInteger i = 0; i < newProfile.buttonStatesEncoded.count; i++) {
-        NSData* buttonStateEncoded = newProfile.buttonStatesEncoded[i];
+    for (NSInteger i = 0; !preserveDefaultWidgetStates && i < layoutStates.count; i++) {
+        NSData* buttonStateEncoded = layoutStates[i];
         OnScreenButtonState *newButtonState = [oscProfileMan unarchiveButtonStateEncoded:buttonStateEncoded];
-        OnScreenWidgetView* widget = [OnScreenWidgetView.mapping objectForKey:@(newButtonState.sequence)];
+        NSNumber *runtimeSequence = self->_embeddedWidgetSequences ? self->_embeddedWidgetSequences[@(newButtonState.sequence)] : @(newButtonState.sequence);
+        OnScreenWidgetView* widget = runtimeSequence ? OnScreenWidgetView.mapping[runtimeSequence] : nil;
+        if (!widget) continue;
         NSData *newButtonStateEncoded;
         if([relocatedWidgetSequences containsObject:@(widget.sequence)]
            || widget.isFolder){
-            newButtonState.position = [oscProfileMan normalizeWidgetPosition:widget.storedCenter];
+            if(!isDefaultProfile) {
+                if (widget.superview == self.streamFrameVC.embeddedWidgetCanvasView) {
+                    CGRect bounds = widget.superview.bounds;
+                    if (bounds.size.width > 0 && bounds.size.height > 0) {
+                        newButtonState.position = CGPointMake((widget.storedCenter.x - bounds.origin.x) / bounds.size.width,
+                                                             (widget.storedCenter.y - bounds.origin.y) / bounds.size.height);
+                    }
+                } else {
+                    newButtonState.position = [oscProfileMan normalizeWidgetPosition:widget.storedCenter];
+                }
+            }
             newButtonState.folded = widget.folded;
             newButtonStateEncoded = [NSKeyedArchiver archivedDataWithRootObject:newButtonState requiringSecureCoding:YES error:nil];
-            newProfile.buttonStatesEncoded[i] = newButtonStateEncoded;
+            layoutStates[i] = newButtonStateEncoded;
         }
     }
         
-    newProfile.unfoldedExclusiveFolderSequence = OnScreenWidgetView.unfoldedExclusiveFolderSequence;
-    newProfile.postExclusiveUnfoldedSequences = OnScreenWidgetView.postExclusiveUnfoldedSequences;
-    newProfile.gamepadOverlayEnabled = _streamFrameVC.virtualGamepadOverlay != nil;
+    if (self->_embeddedWidgetSequences) {
+        NSMutableSet *postExclusive = [NSMutableSet new];
+        int16_t exclusiveSequence = -1;
+        for (NSNumber *source in self->_embeddedWidgetSequences) {
+            NSNumber *runtime = self->_embeddedWidgetSequences[source];
+            if (runtime.shortValue == OnScreenWidgetView.unfoldedExclusiveFolderSequence) exclusiveSequence = source.shortValue;
+            if ([OnScreenWidgetView.postExclusiveUnfoldedSequences containsObject:runtime]) [postExclusive addObject:source];
+        }
+        if (usingSecondaryLayout) {
+            newProfile.secondaryUnfoldedExclusiveFolderSequence = exclusiveSequence;
+            newProfile.secondaryPostExclusiveUnfoldedSequences = postExclusive;
+        } else {
+            newProfile.unfoldedExclusiveFolderSequence = exclusiveSequence;
+            newProfile.postExclusiveUnfoldedSequences = postExclusive;
+        }
+    } else if (!preserveDefaultWidgetStates) {
+        if (usingSecondaryLayout) {
+            newProfile.secondaryUnfoldedExclusiveFolderSequence = OnScreenWidgetView.unfoldedExclusiveFolderSequence;
+            newProfile.secondaryPostExclusiveUnfoldedSequences = OnScreenWidgetView.postExclusiveUnfoldedSequences;
+        } else {
+            newProfile.unfoldedExclusiveFolderSequence = OnScreenWidgetView.unfoldedExclusiveFolderSequence;
+            newProfile.postExclusiveUnfoldedSequences = OnScreenWidgetView.postExclusiveUnfoldedSequences;
+        }
+    }
+#if TARGET_OS_TV
+    newProfile.gamepadOverlayEnabled = false;
+#else
+    // Visibility may be temporarily suppressed by onboarding or controller presence.
+    newProfile.gamepadOverlayEnabled = OnScreenWidgetView.gamepadOverlayFLag;
+#endif
 
-    newProfile.normalizedStreamViewOffset = CGPointMake(_streamFrameVC.streamViewMagnifierContentOffset.x/self.bounds.size.width, _streamFrameVC.streamViewMagnifierContentOffset.y/self.bounds.size.height);
+    CGPoint magnifierOffset = [_streamFrameVC persistableMagnifierContentOffset];
+    newProfile.normalizedStreamViewOffset = CGPointMake(magnifierOffset.x/self.bounds.size.width, magnifierOffset.y/self.bounds.size.height);
     newProfile.streamViewScale = _streamFrameVC.streamViewMagnifierZoomScale;
     
     [oscProfileMan replaceSelectedProfileWith:newProfile overwriteDefault:YES];
@@ -702,6 +1070,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         
         // get streamFrameVC
         if(!self.streamFrameVC) self.streamFrameVC = (StreamFrameViewController* )[PublicUtils parentViewControllerForView:self];
+#if !TARGET_OS_TV
+        NSUInteger onboardingReloadGeneration = ++self->_onboardingProfileReloadGeneration;
+        if (!OnScreenWidgetView.editMode) {
+            [self.streamFrameVC streamOnboardingWidgetProfileWillReload:profile.name embedWithDefaultLayout:profile.embedWithDefaultLayout widgetsReloaded:reloadWidgets];
+        }
+#endif
         
         /*
         if (@available(iOS 13.0, *)) {
@@ -716,24 +1090,83 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         OnScreenWidgetView.gamepadOverlayFLag = profile.gamepadOverlayEnabled;
         ControllerUtil.dualSenseHapticTransient = profile.dualSenseTransient;
 
+        // The selected profile still supplies input/settings; only its widget layout
+        // is composed with Default. Do not persist the composite as either profile.
+        CGSize viewportSize = self->_streamFrameTopLayerView.bounds.size;
+        BOOL prefersSpecializedIPhonePortraitDefaultLayout = [self prefersSpecializedIPhonePortraitDefaultLayoutForProfile:profile viewportSize:viewportSize];
+        BOOL isDefaultProfile = [profile.name isEqualToString:@"Default"];
+        OSCLayoutOrientation viewportOrientation = viewportSize.width >= viewportSize.height
+            ? OSCLayoutOrientationLandscape : OSCLayoutOrientationPortrait;
+        OSCProfile *embeddingProfile = !isDefaultProfile && profile.embedWithDefaultLayout
+            ? [OSCProfilesManager embeddingLayoutForProfile:profile viewportOrientation:viewportOrientation] : nil;
+        OSCProfile *defaultLayout = isDefaultProfile ? profile : nil;
+        if (isDefaultProfile || embeddingProfile) {
+            if (prefersSpecializedIPhonePortraitDefaultLayout && !self->_bundledSpecializedIPhonePortraitDefaultLayout) {
+                self->_bundledSpecializedIPhonePortraitDefaultLayout = [self->oscProfileMan bundledIPadDefaultProfile];
+            }
+            if (prefersSpecializedIPhonePortraitDefaultLayout && self->_bundledSpecializedIPhonePortraitDefaultLayout) {
+                defaultLayout = [self->_bundledSpecializedIPhonePortraitDefaultLayout mutableCopy];
+            } else if (!defaultLayout) {
+                for (OSCProfile *candidate in [self->oscProfileMan getAllProfiles]) {
+                    if ([candidate.name isEqualToString:@"Default"]) { defaultLayout = candidate; break; }
+                }
+            }
+        }
+        OSCProfile *widgetProfile = profile;
+        BOOL embeddingLayout = NO;
+        if (isDefaultProfile && defaultLayout) {
+            widgetProfile = defaultLayout;
+        } else if (embeddingProfile && defaultLayout) {
+            for (NSData *encoded in defaultLayout.buttonStatesEncoded) {
+                OnScreenButtonState *state = [self->oscProfileMan unarchiveButtonStateEncoded:encoded];
+                if (state.widgetType == CustomOnScreenWidget && [state.alias isEqualToString:@"=virtualGamepad"]) {
+                    widgetProfile = defaultLayout;
+                    embeddingLayout = YES;
+                    break;
+                }
+            }
+        }
+        if ([OSCProfilesManager usesIndependentStreamingLayoutsForProfile:widgetProfile]) {
+            widgetProfile = [OSCProfilesManager profile:widgetProfile layoutForOrientation:viewportOrientation];
+        }
         bool hasLegacyWidget = false;
         if(reloadWidgets && !OnScreenWidgetView.editMode){
-            // remove all keyboard widget views first
+            if ([self->_loadedWidgetProfileName isEqualToString:profile.name] &&
+                (self->_prefersSpecializedIPhonePortraitDefaultLayout != prefersSpecializedIPhonePortraitDefaultLayout ||
+                 ([OSCProfilesManager usesIndependentStreamingLayoutsForProfile:profile] &&
+                  self->_loadedWidgetLayoutOrientation != viewportOrientation))) {
+                [OnScreenWidgetView disableFolderAnimationFor:2];
+            }
+            self->_prefersSpecializedIPhonePortraitDefaultLayout = prefersSpecializedIPhonePortraitDefaultLayout;
+            self->_loadedWidgetLayoutOrientation = embeddingLayout ? embeddingProfile.layoutOrientation : viewportOrientation;
+            // Clear the previous container before policy can detach its canvas.
             [self clearOnScreenWidgets];
+            self->_loadedWidgetProfileName = [profile.name copy];
+            self->_embeddedWidgetSequences = nil;
+            self->_usingSpecializedIPhonePortraitDefaultLayout = prefersSpecializedIPhonePortraitDefaultLayout && widgetProfile != profile &&
+                (isDefaultProfile || embeddingLayout) && self->_bundledSpecializedIPhonePortraitDefaultLayout != nil;
+            UIView *widgetCanvas = [self.streamFrameVC widgetCanvasForProfile:widgetProfile];
             
             self->_streamFrameVC.touchDisabled = false;
             self->_streamFrameVC.singleTouchDisabled = false;
+#if !TARGET_OS_TV
             PencilHandler* pencilHandler = [PencilHandler shared];
             if(pencilHandler) pencilHandler.disableTilt = false;
+#endif
 
             bool sequenceGenerated = false;
             bool hasMovableWidget = false;
                         
-            for (NSInteger i = 0; i < profile.buttonStatesEncoded.count; i++) {
-                NSData* buttonStateEncoded = profile.buttonStatesEncoded[i];
+            for (NSInteger i = 0; i < widgetProfile.buttonStatesEncoded.count; i++) {
+                NSData* buttonStateEncoded = widgetProfile.buttonStatesEncoded[i];
                 OnScreenButtonState* buttonState = [self->oscProfileMan unarchiveButtonStateEncoded:buttonStateEncoded];
                 if(buttonState.widgetType == CustomOnScreenWidget){
-                    OnScreenWidgetView* widgetView = [OnScreenWidgetView widgetWithCmdString:buttonState.name buttonLabel:buttonState.alias shape:buttonState.widgetShape profile:profile]; //reconstruct widgetView
+                    OnScreenWidgetView* widgetView = [OnScreenWidgetView widgetWithCmdString:buttonState.name buttonLabel:buttonState.alias shape:buttonState.widgetShape profile:widgetProfile]; //reconstruct widgetView
+                    
+                    if(!widgetView) continue;
+                    
+                    if(PublicUtils.isTVOS
+                       && widgetView.widgetType == WidgetTypeEnumTouchPad) continue;
                     
                     widgetView.functionalWidgetDelegate = (id<OnScreenFunctionalWidgetDelegate>)self->_streamFrameVC;
                     widgetView.motionHandler = motionHandler;
@@ -755,6 +1188,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                     widgetView.translatesAutoresizingMaskIntoConstraints = NO; // weird but this is mandatory, or you will find no key views added to the right place
                     widgetView.widthFactor = buttonState.widthFactor;
                     widgetView.heightFactor = buttonState.heightFactor;
+                    widgetView.gamingWidgetStyle = (GamingWidgetStyle)buttonState.gamingWidgetStyle;
                     widgetView.componentSizeFactor = buttonState.componentSizeFactor;
                     widgetView.borderWidth = buttonState.borderWidth;
                     widgetView.highlightSizeFactor = buttonState.highlightSizeFactor;
@@ -783,7 +1217,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                     
                     widgetView.hidden = !OnScreenWidgetView.enableFolderAnimation && widgetView.parentSequence != -1;
                     // Add the widgetView to the view controller's view
-                    [self->_streamFrameTopLayerView addSubview:widgetView]; // add keyboard button to the stream frame view. must add it to the target view before setting location.
+                    [widgetCanvas addSubview:widgetView]; // Add to its coordinate canvas before setting location.
                     buttonState.position = [self denormalizeWidgetPosition:buttonState.position];
                     [widgetView setLocationWithPosition:buttonState.position];
                     widgetView.sizeReference = [self getCurrentWidgetSizeReference];
@@ -799,6 +1233,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                     [widgetView setupInertialScrollerWithFps:self->settings.framerate.intValue];
                     ///
                     widgetView.sensitivityFactorX = buttonState.sensitivityFactorX;
+                    widgetView.gamingWidgetStyle = (GamingWidgetStyle)buttonState.gamingWidgetStyle;
                     widgetView.componentSizeFactor = buttonState.componentSizeFactor;
                     widgetView.touchPointAnchored = buttonState.touchPointAnchored;
                     widgetView.stickIndicatorOffset = buttonState.stickIndicatorOffset;
@@ -814,7 +1249,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                     if(sequenceGenerated){
                         // NSLog(@"widgetView.sequence %d %f", widgetView.sequence, CACurrentMediaTime());
                         buttonState.sequence = widgetView.sequence;
-                        profile.buttonStatesEncoded[i] = [NSKeyedArchiver archivedDataWithRootObject:buttonState requiringSecureCoding:YES error:nil];
+                        widgetProfile.buttonStatesEncoded[i] = [NSKeyedArchiver archivedDataWithRootObject:buttonState requiringSecureCoding:YES error:nil];
                     }
                     
                     [widgetView accessWidgetAttributes];
@@ -824,47 +1259,142 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                 else if(buttonState.widgetType == LegacyOnScreenControls) hasLegacyWidget = true;
             }
             
-            if(sequenceGenerated && hasMovableWidget){
+            if(sequenceGenerated && hasMovableWidget && widgetProfile == profile){
                 [self->oscProfileMan replaceSelectedProfileWith:profile overwriteDefault:YES];
             }
             
-            OnScreenWidgetView.deepestButton = nil;
-            UIView* deepestButton = [OnScreenWidgetView getDeepestButton];
+            // OnScreenWidgetView.deepestButton = nil;
+            UIView* deepestButton = OnScreenWidgetView.deepestButton;
             NSMutableSet* motionControlButtons = [NSMutableSet new];
             if(deepestButton){
-                for (UIView *subview in self->_streamFrameTopLayerView.subviews) {
+                for (UIView *subview in widgetCanvas.subviews) {
                     if ([subview isKindOfClass:[OnScreenWidgetView class]]) {
                         OnScreenWidgetView* widget = (OnScreenWidgetView* ) subview;
                         if(widget.widgetType == WidgetTypeEnumTouchPad){
-                            [self->_streamFrameTopLayerView insertSubview:subview belowSubview:deepestButton];
+                            [widgetCanvas insertSubview:subview belowSubview:deepestButton];
                         }
                         if(widget.isMotionControlButton) [motionControlButtons addObject:widget];
                     }
                 }
                 for(OnScreenWidgetView* button in motionControlButtons) {
-                    [self->_streamFrameTopLayerView insertSubview:button belowSubview:deepestButton];
+                    [widgetCanvas insertSubview:button belowSubview:deepestButton];
                 }
             }
         }
         
-        OnScreenWidgetView.unfoldedExclusiveFolderSequence = profile.unfoldedExclusiveFolderSequence;
-        [OnScreenWidgetView setPostExclusiveUnfoldeds:profile.postExclusiveUnfoldedSequences];
-        [OnScreenWidgetView restoreFoldedStates];
-        
+        if(reloadWidgets && !OnScreenWidgetView.editMode){
+            if (self->_usingSpecializedIPhonePortraitDefaultLayout && self.streamFrameVC.widgetCanvasView) {
+                [OnScreenWidgetView layoutPortraitDefaultFoldersInCanvas:self.streamFrameVC.widgetCanvasView];
+            }
+            OnScreenWidgetView.unfoldedExclusiveFolderSequence = widgetProfile.unfoldedExclusiveFolderSequence;
+            [OnScreenWidgetView setPostExclusiveUnfoldeds:widgetProfile.postExclusiveUnfoldedSequences];
+            [OnScreenWidgetView restoreFoldedStates];
+            if (embeddingLayout) {
+                OnScreenWidgetView *destination = nil;
+                OnScreenWidgetView *clearTarget = nil;
+                for (OnScreenWidgetView *widget in OnScreenWidgetView.mapping.allValues) {
+                    if (widget.isFolder && [widget.widgetLabel isEqualToString:@"=virtualGamepad"]) {
+                        destination = widget;
+                    }
+                    if (widget.isFolder && [widget.widgetLabel isEqualToString:@"=kbm"]) {
+                        clearTarget = widget;
+                    }
+                    if(destination && clearTarget) break;
+                }
+                if (destination) {
+                    [OnScreenWidgetView disableFolderAnimationFor:3.5];
+                    [OnScreenWidgetView clearSubWidgetsFor:clearTarget recursive:YES];
+                    [OnScreenWidgetView clearSubWidgetsFor:destination recursive:YES];
+                    NSMutableSet *survivingUnfolded = [OnScreenWidgetView.postExclusiveUnfoldedSequences mutableCopy];
+                    for (NSNumber *sequence in OnScreenWidgetView.postExclusiveUnfoldedSequences) {
+                        if (!OnScreenWidgetView.mapping[sequence]) [survivingUnfolded removeObject:sequence];
+                    }
+                    [OnScreenWidgetView setPostExclusiveUnfoldeds:survivingUnfolded];
+                    if (!OnScreenWidgetView.mapping[@(OnScreenWidgetView.unfoldedExclusiveFolderSequence)]) {
+                        OnScreenWidgetView.unfoldedExclusiveFolderSequence = -1;
+                    }
+                    NSMutableDictionary<NSNumber *, NSNumber *> *sequences = [NSMutableDictionary new];
+                    UIView *destinationCanvas = destination.superview;
+                    UIView *canvas = [self.streamFrameVC embeddedWidgetCanvasForProfile:embeddingProfile];
+                    [OnScreenWidgetView loadWidgetsFromProfile:embeddingProfile intoFolder:destination configure:^(OnScreenWidgetView *widget, OnScreenButtonState *state) {
+                        sequences[@(state.sequence)] = @(widget.sequence);
+                        widget.functionalWidgetDelegate = (id<OnScreenFunctionalWidgetDelegate>)self.streamFrameVC;
+                        widget.motionHandler = motionHandler;
+                        widget.storedAutoDockIdleDuration = widget.autoDockIdleDuration;
+                        widget.persistedFolded = widget.folded;
+                        if ([widget.cmdString isEqualToString:@"NOSINGLETOUCH"]) widget.buttonMode = movable;
+                        [canvas addSubview:widget];
+                        [widget setLocationWithPosition:[self denormalizeWidgetPosition:state.position inCanvas:canvas]];
+                        widget.sizeReference = [self widgetSizeReferenceForCanvas:canvas];
+                        [widget setupAutoTapTimer];
+                        [widget setupInertialScrollerWithFps:self->settings.framerate.intValue];
+                    }];
+                    self->_embeddedWidgetSequences = sequences;
+                    destination.widgetLabel = profile.name;
+                    [destination setupAtrributedText];
+                    // Expanding synchronously changes folder.folded before those old
+                    // folding completions run and can leave the children disabled.
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (OnScreenWidgetView.mapping[@(destination.sequence)] != destination || destination.superview != destinationCanvas) return;
+                        [OnScreenWidgetView setWithFolded:NO for:destination];
+                    });
+                    for (NSNumber *sequence in sequences.allValues) {
+                        OnScreenWidgetView *widget = OnScreenWidgetView.mapping[sequence];
+                        [widget setupAtrributedText];
+                        OnScreenWidgetView *deepest = nil;
+                        for (UIView *sibling in canvas.subviews) {
+                            if ([sibling isKindOfClass:OnScreenWidgetView.class] && ((OnScreenWidgetView *)sibling).widgetType == WidgetTypeEnumButton) {
+                                deepest = (OnScreenWidgetView *)sibling;
+                                break;
+                            }
+                        }
+                        if (deepest && (widget.widgetType == WidgetTypeEnumTouchPad || widget.isMotionControlButton)) {
+                            [canvas insertSubview:widget belowSubview:deepest];
+                        }
+                    }
+                }
+            }
+        }
+
         NSLog(@"hasLegacyWidget %d %f", hasLegacyWidget, CACurrentMediaTime());
         // legacy widgets
         if(!OnScreenWidgetView.editMode && (hasLegacyWidget || !reloadWidgets)){
-            if([self isOnScreenWidgetEnabled]) [self reloadLegacyWidgets:profile];
+            OSCProfile *legacyProfile = embeddingLayout ? embeddingProfile :
+                ([OSCProfilesManager usesIndependentStreamingLayoutsForProfile:profile] ? widgetProfile : profile);
+            if([self isOnScreenWidgetEnabled]) [self reloadLegacyWidgets:legacyProfile];
             else [self disableOnScreenControls];
         }
         
         if(reloadWidgets && !OnScreenWidgetView.editMode){
+#if !TARGET_OS_TV
             [PencilHandler.shared setupPressureLUTWithProfile:profile];
+
+#endif
         }
         
         [self.streamFrameVC restorePersistedStreamViewOffsetAndScaleWithProfile:profile];
+#if !TARGET_OS_TV
+        [self.streamFrameVC bringFloatingKeyboardButtonToFront];
+#endif
         [self updateTouchHandlerWithProfile:profile];
+        if (reloadWidgets && !OnScreenWidgetView.editMode) {
+            // All parents/sequences are now mapped, including dynamically embedded widgets.
+            [OnScreenWidgetView configureFoldedDefaultLayoutInCanvas:self.streamFrameVC.widgetCanvasView profile:profile];
+            [OnScreenWidgetView refreshLoadedWidgetBubbleFeedbackEligibility];
+            [OnScreenWidgetView refreshVisibilityMaterials];
+        }
         OnScreenWidgetView.profileChangedDuringStreaming = false;
+#if !TARGET_OS_TV
+        if (!OnScreenWidgetView.editMode) {
+            NSString *widgetProfileName = [profile.name copy];
+            BOOL widgetProfileEmbedsDefaultLayout = profile.embedWithDefaultLayout;
+            // Folder restoration queues work on main; notify after those queued updates.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (onboardingReloadGeneration != self->_onboardingProfileReloadGeneration) return;
+                [self.streamFrameVC streamOnboardingWidgetProfileDidReload:widgetProfileName embedWithDefaultLayout:widgetProfileEmbedsDefaultLayout widgetsReloaded:reloadWidgets];
+            });
+        }
+#endif
     });
 }
 
@@ -879,11 +1409,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 
 - (CGSize) getVideoAreaSize {
-    if (self.bounds.size.width > self.bounds.size.height * streamAspectRatio) {
-        return CGSizeMake(self.bounds.size.height * streamAspectRatio, self.bounds.size.height);
-    } else {
-        return CGSizeMake(self.bounds.size.width, self.bounds.size.width / streamAspectRatio);
-    }
+    return self.inputGeometry.videoRect.size;
 }
 
 - (CGPoint) adjustCoordinatesForVideoArea:(CGPoint)point {
@@ -942,6 +1468,21 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     return 90 - MIN(90, altitudeDegs);
 }
 
+static CGFloat previousRollAngle = 0;
+- (uint16_t)getBarrelRollFromRollAngle:(CGFloat)rollAngle API_AVAILABLE(ios(17.5)) {
+    if(previousRollAngle == 0){
+        previousRollAngle = rollAngle;
+    }
+    else {
+        PencilHandler.barrelRollChanged = rollAngle != previousRollAngle;
+    }
+    
+    CGFloat degrees = rollAngle * (180.0 / M_PI);
+    CGFloat uiKitRoll = fmod(fmod(degrees, 360.0) + 360.0, 360.0);
+    CGFloat twist = PencilHandler.shared.reverseBarrelRoll ? uiKitRoll : fmod(360.0 - uiKitRoll, 360.0);
+    return ((uint16_t)lround(twist)) % 360;
+}
+
 - (BOOL)sendStylusEvent:(UITouch*)event {
     uint8_t type;
     
@@ -973,11 +1514,17 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     
     // CGFloat pressure = (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle);
     
-    return LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
-                          (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
-                          0.0f, 0.0f,
-                          [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
-                          [self getTiltFromAltitudeAngle:event.altitudeAngle]) != LI_ERR_UNSUPPORTED;
+    uint16_t barrelRoll = LI_BARREL_ROLL_UNKNOWN;
+    if (@available(iOS 17.5, *)) {
+        barrelRoll = [self getBarrelRollFromRollAngle:event.rollAngle];
+    }
+
+    return LiSendPenEventWithBarrelRoll(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
+                                        (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
+                                        0.0f, 0.0f,
+                                        [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
+                                        [self getTiltFromAltitudeAngle:event.altitudeAngle],
+                                        barrelRoll) != LI_ERR_UNSUPPORTED;
 }
 
 - (void)sendStylusHoverEvent:(UIHoverGestureRecognizer*)gesture API_AVAILABLE(ios(13.0)) {
@@ -1010,7 +1557,6 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
     CGPoint originalLocation = [gesture locationInView:self];
     CGPoint location = [self adjustCoordinatesForVideoArea:originalLocation];
-    NSLog(@" location %f, %f", location.x, location.y);
     PencilHandler* handler = PencilHandler.shared;
     location = CGPointApplyAffineTransform(location, CGAffineTransformMakeTranslation(handler.pencilTipOffset.x, handler.pencilTipOffset.y));
     
@@ -1025,19 +1571,28 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     
     uint16_t rotationAngle = LI_ROT_UNKNOWN;
     uint8_t tiltAngle = LI_TILT_UNKNOWN;
+    uint16_t barrelRoll = LI_BARREL_ROLL_UNKNOWN;
 #if defined(__IPHONE_16_4) || defined(__TVOS_16_4)
     if (@available(iOS 16.4, *)) {
         rotationAngle = [self getRotationFromAzimuthAngle:[gesture azimuthAngleInView:self]];
         tiltAngle = [self getTiltFromAltitudeAngle:gesture.altitudeAngle];
     }
 #endif
+
+    if (@available(iOS 17.5, *)) {
+        barrelRoll = [self getBarrelRollFromRollAngle:gesture.rollAngle];
+    }
     
-    
+    __block CGPoint normalizedHoverLocation = CGPointMake(location.x/videoSize.width, location.y/videoSize.height);
     dispatch_after(0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0), ^{// Code to execute after the delay
         if(PencilHandler.isDrawing && PencilHandler.pencilAndHoverMode == pencilOnly && PencilHandler.pencilAndHoverMode == hoverDisabled) return;
         switch (PencilHandler.pencilAndHoverMode) {
             case pencilOnly:
-                LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height, distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
+                if(PencilHandler.isTurningToHover) {
+                     normalizedHoverLocation = PencilHandler.shared.latestNormalizedLocation;
+                    PencilHandler.isTurningToHover = false;
+                }
+                if(!PencilHandler.isDrawing) LiSendPenEventWithBarrelRoll(type, LI_TOOL_TYPE_PEN, 0, normalizedHoverLocation.x, normalizedHoverLocation.y, distance, 0.0f, 0.0f, rotationAngle, tiltAngle, barrelRoll) ;
                 break;
             case pencilToMouse:
                 if(gesture.state != UIGestureRecognizerStateEnded) [self updateCursorLocation:originalLocation isMouse:NO];
@@ -1058,14 +1613,16 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 #endif
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
-#if !TARGET_OS_TV
+#if TARGET_OS_TV
+    return;
+#else
     // if (@available(iOS 13.4, *)) {
     // cancel restriction of native touch for iOS13.3 & lower
-    if (touchMode == NativeTouchOnly) {
+    if (touchMode == TouchModeNativeOnly) {
         [touchHandler touchesBegan:touches withEvent:event];
         return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
     }
-    // else if(touchMode == RelativeTouch && keyboardToggleRecognizer.numberOfTouchesRequired == 1) return;
+    // else if(touchMode == TouchModeRelative && keyboardToggleRecognizer.numberOfTouchesRequired == 1) return;
     
     NSMutableSet* pencilTouches = [NSMutableSet set];
     for (UITouch* touch in touches) {
@@ -1077,12 +1634,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     if(pencilTouches.count>0){
         [_pencilHandler touchesBegan:pencilTouches withEvent:event];
         GenericUtils.pencilInStreaming = true;
-        if(touchMode == AbsoluteTouch) [_streamFrameVC setMagnifierViewportInteractionEnabled:false];
+        if(touchMode == TouchModeAbsolute) [_streamFrameVC setMagnifierViewportInteractionEnabled:false];
         nonPencilTouches = [touches mutableCopy];
         [nonPencilTouches minusSet:pencilTouches];
     }
     
-#endif
     if ([self handleMouseButtonEvent:BUTTON_ACTION_PRESS
                           forTouches:touches
                            withEvent:event]) {
@@ -1096,11 +1652,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     [self startInteractionTimer];
     
     NSSet* targetTouches = nonPencilTouches ? nonPencilTouches : touches;
-    if(touchMode != AbsoluteTouch){
+    if(touchMode != TouchModeAbsolute){
         if([self isOnScreenWidgetEnabled]) [self->_onScreenControls handleTouchDownEvent:targetTouches];
         [self->touchHandler touchesBegan:targetTouches withEvent:event];
     }
     else if(![_onScreenControls handleTouchDownEvent:targetTouches]) [touchHandler touchesBegan:targetTouches withEvent:event];
+#endif
 }
 
 - (UIBarButtonItem *)createButtonWithImageNamed:(NSString *)imageName backgroundColor:(UIColor *)backgroundColor target:(id)target action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable isDoneButton:(bool)isDoneButton {
@@ -1232,7 +1789,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
 #if !TARGET_OS_TV
     
-    if (touchMode == NativeTouchOnly) {
+    if (touchMode == TouchModeNativeOnly) {
         [touchHandler touchesMoved:touches withEvent:event];
         return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
     }
@@ -1261,7 +1818,6 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                 return;
             }
         }
-#endif
     }
     NSMutableSet* nonPencilTouches;
     if(pencilTouches.count>0){
@@ -1273,11 +1829,18 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     hasUserInteracted = YES;
     
     NSSet* targetTouches = nonPencilTouches ? nonPencilTouches : touches;
-    if(self->touchMode != AbsoluteTouch){
+    
+    if(!touchHandler) {
+        [sessionTouchHandler touchesMoved:targetTouches withEvent:event];
+        return;
+    }
+    
+    if(self->touchMode != TouchModeAbsolute){
         [self->touchHandler touchesMoved:targetTouches withEvent:event];
         if([self isOnScreenWidgetEnabled]) [self->_onScreenControls handleTouchMovedEvent:targetTouches];
     }
     else if(![self->_onScreenControls handleTouchMovedEvent:targetTouches]) [self->touchHandler touchesMoved:targetTouches withEvent:event];
+#endif
 }
 
 - (void) handleKeyCombos:(UIPress*) press{
@@ -1392,9 +1955,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-#if !TARGET_OS_TV
+#if TARGET_OS_TV
+    return;
+#else
 
-    if (touchMode == NativeTouchOnly) {
+    if (touchMode == TouchModeNativeOnly) {
         [touchHandler touchesEnded:touches withEvent:event];
         return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
     }
@@ -1412,7 +1977,6 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [nonPencilTouches minusSet:pencilTouches];
     }
 
-#endif
     if ([self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
                           forTouches:nonPencilTouches ? nonPencilTouches : touches
                            withEvent:event]) {
@@ -1425,17 +1989,24 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     hasUserInteracted = YES;
     
     NSSet* targetTouches = nonPencilTouches ? nonPencilTouches : touches;
-    if(touchMode != AbsoluteTouch){
+    
+    if(!touchHandler) {
+        [sessionTouchHandler touchesEnded:targetTouches withEvent:event];
+        return;
+    }
+    
+    if(touchMode != TouchModeAbsolute){
         [self->touchHandler touchesEnded:targetTouches withEvent:event]; // when touches ended, must call the native touchhandler before onScreenControls, since the NSSet of touches captured by on screen button shall be updated later
         if([self isOnScreenWidgetEnabled]) [self->_onScreenControls handleTouchUpEvent:targetTouches];
     }
     else if(![_onScreenControls handleTouchUpEvent:targetTouches]) [touchHandler touchesEnded:targetTouches withEvent:event];
+#endif
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
     [touchHandler touchesCancelled:touches withEvent:event];
 #if !TARGET_OS_TV
-    if (touchMode == NativeTouchOnly) return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
+    if (touchMode == TouchModeNativeOnly) return; //This is a native touch oriented fork, in pure native touch mode, this call back method deals with native touch only.
     for (UITouch* touch in touches) {
         if (touch.type == UITouchTypePencil) {
             [self touchesEnded:touches withEvent:event];
@@ -1482,13 +2053,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
     
     // This logic mimics what iOS does with AVLayerVideoGravityResizeAspect
-    CGSize videoSize;
+    CGSize videoSize = [self getVideoAreaSize];
     CGPoint videoOrigin;
-    if (self.bounds.size.width > self.bounds.size.height * streamAspectRatio) {
-        videoSize = CGSizeMake(self.bounds.size.height * streamAspectRatio, self.bounds.size.height);
-    } else {
-        videoSize = CGSizeMake(self.bounds.size.width, self.bounds.size.width / streamAspectRatio);
-    }
     videoOrigin = CGPointMake(self.bounds.size.width / 2 - videoSize.width / 2,
                               self.bounds.size.height / 2 - videoSize.height / 2);
     
@@ -1497,7 +2063,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     if (lastMouseButtonMask == 0) {
         dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.001 * NSEC_PER_SEC));
         dispatch_after(delayTime, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0), ^{
-            if(!self->isPencilHovering) [self updateCursorLocation:request.location isMouse:YES];
+            if(!self->isPencilHovering) {
+                [self updateCursorLocation:request.location isMouse:YES];
+            }
         });
     }
     
@@ -1597,67 +2165,28 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    // This method is called when the "Return" key is pressed.
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
-    usleep(50 * 1000);
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
-    return NO;
+    return [IMEHelper handleReturn:textField];
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {
+    if (textField == keyInputField) {
+        [IMEHelper didEndEditing:textField];
+    }
     for (NSNumber* keyCode in keysDown) {
         LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
     }
     [keysDown removeAllObjects];
 }
 
+#if !TARGET_OS_TV
 - (void)inputAccessoryBarDidTapClose:(InputAccessoryBar *)bar  API_AVAILABLE(ios(13.0)){
     [keyInputField resignFirstResponder];
     isInputingText = false;
 }
+#endif
 
 - (void)onKeyboardPressed:(UITextField *)textField {
-
-    if (textField.markedTextRange) return;
-
-    NSString* inputText = textField.text;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        // If the text became empty, we know the user pressed the backspace key.
-        if ([inputText isEqual:@""]) {
-            LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
-            usleep(50 * 1000);
-            LiSendKeyboardEvent(0x08, KEY_ACTION_UP, 0);
-        } else {
-            // Character 0 will be our known sentinel value
-            
-            // Check if any characters exist which can't be represented in a basic key event
-            for (int i = 1; i < [inputText length]; i++) {
-                struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                if (event.keycode == 0) {
-                    // We found an unknown key, so send the entire string as UTF-8
-                    const char* utf8String = [inputText UTF8String];
-                    
-                    // Skip the first character which is our sentinel
-                    LiSendUtf8TextEvent(utf8String + 1, (int)strlen(utf8String) - 1);
-                    return;
-                }
-            }
-            
-            // We didn't find any unknown characters, so send them all as basic key events
-            for (int i = 1; i < [inputText length]; i++) {
-                struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                assert(event.keycode != 0);
-                [self sendLowLevelEvent:event];
-            }
-        }
-    });
-    
-    // Reset text field back to known state
-    textField.text = @"0";
-    
-    // Move the insertion point back to the end of the text box
-    UITextRange *textRange = [textField textRangeFromPosition:textField.endOfDocument toPosition:textField.endOfDocument];
-    [textField setSelectedTextRange:textRange];
+    [IMEHelper handleEditingChanged:textField];
 }
 
 - (void)specialCharPressed:(UIKeyCommand *)cmd {
@@ -1672,20 +2201,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)sendLowLevelEvent:(struct KeyEvent)event {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        // When we want to send a modified key (like uppercase letters) we need to send the
-        // modifier ("shift") seperately from the key itself.
-        if (event.modifier != 0) {
-            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
-        }
-        // Let the host know these are not (necessarily) normalized to US English scancodes
-        LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        usleep(50 * 1000);
-        LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        if (event.modifier != 0) {
-            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
-        }
-    });
+    [IMEHelper sendKeyWithCode:event.keycode modifierCode:event.modifierKeycode modifiers:event.modifier];
 }
 
 - (BOOL)canBecomeFirstResponder {
@@ -1783,13 +2299,17 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)alterAbsTouchDragWith:(int32_t)mouseButton{
+#if !TARGET_OS_TV
     if([touchHandler isKindOfClass:[AbsoluteTouchHandler class]]){
         AbsoluteTouchHandler* handler = (AbsoluteTouchHandler* )touchHandler;
         AbsoluteTouchHandler.mouseButtonForCursorMove = mouseButton;
         [handler pauseLeftButtonDrag];
     }
     else return;
+#endif
 }
+
+#if !TARGET_OS_TV
 
 - (void)switchPencilHover{
     [_pencilHandler switchPencilHover];
@@ -1811,22 +2331,37 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)toggleTouchDisabled:(bool)disabled{
+    if (disabled && [sessionTouchHandler isKindOfClass:[RelativeTouchHandler class]]) {
+        [(RelativeTouchHandler*)sessionTouchHandler reset];
+    }
     touchHandler = disabled ? nil : sessionTouchHandler;
 }
 
+- (BOOL)isMultipleTouchEnabled {
+    return YES;
+}
+
+#endif
+
 - (void)cleanUp{
+#if TARGET_OS_TV
+    tvOSRemoteTextInputLoopActive = NO;
+    [GamepadNavigationIllustrationHud setTvOSSystemTextInputActive:NO];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:VoidLinkTvOSRemoteMenuTappedNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:VoidLinkTvOSRemotePlayPauseTappedNotification object:nil];
+#endif
+#if !TARGET_OS_TV
+    if ([sessionTouchHandler isKindOfClass:[RelativeTouchHandler class]]) {
+        [(RelativeTouchHandler*)sessionTouchHandler reset];
+    }
+#endif
     [keyInputField resignFirstResponder];
+    keyInputField.backspaceHandler = nil;
     keyInputField.delegate = nil;
 }
 
 - (void)dealloc{
     NSLog(@"dealloc streamView %f", CACurrentMediaTime());
 }
-
-#if !TARGET_OS_TV
-- (BOOL)isMultipleTouchEnabled {
-    return YES;
-}
-#endif
 
 @end

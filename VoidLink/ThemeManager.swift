@@ -16,12 +16,54 @@ class ThemeManager: NSObject {
     
     private static var _privateUserInterfaceStyle: UIUserInterfaceStyle = .unspecified
     private static var _userInterfaceStyle: UIUserInterfaceStyle = .unspecified
+
+    #if os(iOS) && compiler(>=6.4)
+    private static let hingeStatusObserver = NotificationCenter.default.addObserver(
+        forName: PublicUtils.hingeStatusDidChangeNotification,
+        object: nil,
+        queue: .main
+    ) { _ in
+        /* ThemeManager.systemUserInterfaceStyleDidChange(
+            PublicUtils.currentScreen.traitCollection.userInterfaceStyle
+        ) */
+    }
+    #endif
+
+    // Keep the user's System preference separate from the explicit style used
+    // to stabilize UIKit while a Duo scene moves between its displays.
+    @objc class func pinsSystemStyleForFoldable() -> Bool {
+        #if os(iOS) && compiler(>=6.4)
+        if #available(iOS 27.1, *) {
+            return PublicUtils.isFoldableRAMCached
+        }
+        #endif
+        return false
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    private class func currentSystemStyle() -> UIUserInterfaceStyle {
+        if pinsSystemStyleForFoldable() {
+            // Window/controller overrides do not override their parent scene.
+            let scenes = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .filter { $0.session.role == .windowApplication }
+            let scene = scenes.first { $0.windows.contains { $0.isKeyWindow } }
+                ?? scenes.first { $0.activationState == .foregroundActive }
+                ?? scenes.first
+            if let scene {
+                return scene.traitCollection.userInterfaceStyle
+            }
+        }
+        return PublicUtils.currentScreen.traitCollection.userInterfaceStyle
+    }
     
     @objc class func setPublicUIStyle() -> UIColor {
+        #if os(iOS) && compiler(>=6.4)
+        _ = hingeStatusObserver
+        #endif
         if #available(iOS 13.0, *) {
-            let traitCollection = UIScreen.main.traitCollection
             if _privateUserInterfaceStyle == .unspecified {
-                _userInterfaceStyle = traitCollection.userInterfaceStyle
+                _userInterfaceStyle = currentSystemStyle()
             } else {
                 _userInterfaceStyle = _privateUserInterfaceStyle
             }
@@ -35,18 +77,25 @@ class ThemeManager: NSObject {
     }
 
     @objc class func overrideUserInterfaceStyle() -> UIUserInterfaceStyle {
+        if pinsSystemStyleForFoldable(), _privateUserInterfaceStyle == .unspecified {
+            return userInterfaceStyle()
+        }
         return _privateUserInterfaceStyle
     }
     
     @objc class func setUserInterfaceStyle(_ style: UIUserInterfaceStyle) {
         let oldUserInterfaceStyle = _userInterfaceStyle
         _privateUserInterfaceStyle = style
-        applyUserInterfaceStyleOverride(style)
-        
-        _ = setPublicUIStyle()
+        if pinsSystemStyleForFoldable() {
+            _ = setPublicUIStyle()
+            applyUserInterfaceStyleOverride(overrideUserInterfaceStyle())
+        } else {
+            applyUserInterfaceStyleOverride(style)
+            _ = setPublicUIStyle()
+        }
 
         if oldUserInterfaceStyle == _userInterfaceStyle {
-            return
+            // return
         }
         
         NotificationCenter.default.post(
@@ -64,11 +113,13 @@ class ThemeManager: NSObject {
         }
 
         let oldUserInterfaceStyle = _userInterfaceStyle
-        _userInterfaceStyle = style
-        applyUserInterfaceStyleOverride(.unspecified)
+        // A controller callback can now report our pinned style. Read the
+        // unmodified scene instead when following the system on Duo.
+        _userInterfaceStyle = pinsSystemStyleForFoldable() ? currentSystemStyle() : style
+        applyUserInterfaceStyleOverride(pinsSystemStyleForFoldable() ? _userInterfaceStyle : .unspecified)
 
         if oldUserInterfaceStyle == _userInterfaceStyle {
-            return
+            // return
         }
 
         NotificationCenter.default.post(
@@ -111,6 +162,14 @@ class ThemeManager: NSObject {
             )
             
         default:
+#if os(tvOS)
+            return UIColor(
+                red: 28.0/255.0,
+                green: 28.0/255.0,
+                blue: 30.0/255.0,
+                alpha: 1
+            )
+#else
             if #available(iOS 13.0, *) {
                 let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
                 return UIColor.secondarySystemBackground.resolvedColor(with: darkTraits)
@@ -122,6 +181,7 @@ class ThemeManager: NSObject {
                     alpha: 1
                 )
             }
+#endif
         }
     }
     
@@ -138,12 +198,16 @@ class ThemeManager: NSObject {
             )
             
         default:
+#if os(tvOS)
+            return UIColor.black
+#else
             if #available(iOS 13.0, *) {
                 let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
                 return UIColor.systemGroupedBackground.resolvedColor(with: darkTraits)
             } else {
                 return UIColor.black
             }
+#endif
         }
     }
     
@@ -176,6 +240,14 @@ class ThemeManager: NSObject {
         case .light:
             return UIColor.white
         default:
+#if os(tvOS)
+            return UIColor(
+                red: 44.0/255.0,
+                green: 44.0/255.0,
+                blue: 46.0/255.0,
+                alpha: 1
+            )
+#else
             if #available(iOS 13.0, *) {
                 // return UIColor.secondarySystemBackground
                 let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
@@ -188,6 +260,7 @@ class ThemeManager: NSObject {
                     alpha: 1
                 )
             }
+#endif
         }
     }
     
@@ -298,6 +371,10 @@ class ThemeManager: NSObject {
         ) // #0A84FF
     }
     
+    @objc static var appGreenColor: UIColor {
+        UIColor(red: 52 / 255, green: 199 / 255, blue: 89 / 255, alpha: 1)
+    }
+
     @objc static var appSecondaryColor: UIColor {
         
         let originalColor = appPrimaryColor
@@ -326,9 +403,18 @@ class ThemeManager: NSObject {
     }
     
     @objc static var appPrimaryColorWithAlpha: UIColor {
+        if userInterfaceStyle() == .dark {
+            return appPrimaryColor.withAlphaComponent(PublicUtils.isTVOS ? 0.313 : 0.275)
+        }
         return appPrimaryColor.withAlphaComponent(0.24)
     }
     
+    /// Host Settings controller-navigation fill; tune independently of other menus and icons.
+    static var hostSettingsNavigationHighlightColor: UIColor {
+        guard userInterfaceStyle() == .dark else { return appPrimaryColorWithAlpha }
+        return appPrimaryColor.withAlphaComponent(PublicUtils.isTVOS ? 0.125 : 0.1625)
+    }
+
     @objc static var textTintColorWithAlpha: UIColor {
         return appPrimaryColor.withAlphaComponent(0.24)
     }
@@ -355,13 +441,20 @@ class ThemeManager: NSObject {
     @objc static var liquidGlassSwitchOffTint: UIColor {
         switch userInterfaceStyle() {
         case .light:
+#if os(tvOS)
+            return UIColor(white: 1, alpha: 0.18)
+#else
             return UIColor.systemFill
+#endif
         default:
             return UIColor.clear
         }
     }
     
     @objc static var liquidGlassSliderMaxTrackTint: UIColor {
+#if os(tvOS)
+        return UIColor(white: 1, alpha: 0.16)
+#else
         if #available(iOS 13.0, *) {
             switch userInterfaceStyle() {
             case .light:
@@ -373,5 +466,6 @@ class ThemeManager: NSObject {
         else {
             return UIColor.black
         }
+#endif
     }
 }

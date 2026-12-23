@@ -8,6 +8,70 @@
 import UIKit
 
 @objc class AlertControllerUtil: NSObject {
+    static func showAutoDismissNotice(in presenter: UIViewController, message: String, seconds: TimeInterval) {
+        let notice = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        presenter.present(notice, animated: true) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak notice] in
+                notice?.dismiss(animated: true)
+            }
+        }
+    }
+
+    @MainActor static func afterActionDismissal(of alert: UIAlertController?, then action: @escaping () -> Void) {
+        DispatchQueue.main.async { [weak alert] in
+            if let alert, let transition = alert.transitionCoordinator, alert.isBeingDismissed,
+               transition.animate(alongsideTransition: nil, completion: { _ in action() }) {
+                return
+            }
+            if let alert, alert.presentingViewController != nil {
+                alert.dismiss(animated: true, completion: action)
+            } else {
+                action()
+            }
+        }
+    }
+
+    /// A self-contained countdown: expiry and Launch Now both continue after dismissal.
+    /// Returning the alert lets the caller cancel its own automation without global state.
+    @nonobjc static func showContinuingCountdown(in presenter: UIViewController, message: String,
+                                                seconds: Int, completion: @escaping () -> Void) -> UIAlertController {
+        let alert = UIAlertController(title: nil, message: "\(message)\n\n\(seconds)", preferredStyle: .alert)
+        var remaining = seconds
+        var finished = false
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let finish = { [weak alert] in
+            guard !finished else { return }
+            finished = true
+            timer.cancel()
+            alert?.dismiss(animated: true, completion: completion)
+        }
+        alert.addAction(UIAlertAction(title: "Launch Now".localized, style: .cancel) { [weak alert] _ in
+            // UIAlertAction dismisses the alert itself; wait for that transition.
+            guard !finished else { return }
+            finished = true
+            timer.cancel()
+            DispatchQueue.main.async {
+                if let transition = alert?.transitionCoordinator {
+                    transition.animate(alongsideTransition: nil) { _ in completion() }
+                } else {
+                    completion()
+                }
+            }
+        })
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak alert] in
+            guard let alert, alert.presentingViewController != nil else {
+                timer.cancel()
+                return
+            }
+            remaining -= 1
+            if remaining <= 0 { finish() }
+            else { alert.message = "\(message)\n\n\(remaining)" }
+        }
+        presenter.present(alert, animated: true) { timer.resume() }
+        return alert
+    }
+
     private enum AlertTextRole {
         case title
         case message
@@ -19,6 +83,10 @@ import UIKit
             return countdownText
         }
         return "\(baseMessage)\n\n\(countdownText)"
+    }
+
+    private static func makeCountdownButtonTitle(baseButtonTitle: String, remainingSeconds: Int) -> String {
+        "\(baseButtonTitle) (\(remainingSeconds))"
     }
 
     @available(iOS 13.0, *)
@@ -69,7 +137,7 @@ import UIKit
     ///   - viewController: 要显示弹窗的控制器
     ///   - title: 弹窗标题
     ///   - message: 弹窗内容
-    ///   - buttonTitle: 按钮初始文字（倒计时结束后显示）
+    ///   - buttonTitle: 按钮文字；非 Mac-as-iPad 环境会在倒计时期间一同显示剩余秒数
     ///   - countdown: 倒计时秒数
     ///   - completion: 点击确认或倒计时结束的回调
     
@@ -92,6 +160,11 @@ import UIKit
     ) {
         var remainingSeconds = countdown
         let originalMessage = message
+        let showsCountdownInButton = countdown > 0 &&
+            !autoCompletion &&
+            !PublicUtils.isRunningOnMacAsiPadApp &&
+            !buttonTitle.isEmpty
+        let showsCountdownInMessage = countdown > 0 && !autoCompletion && !showsCountdownInButton
         var isAlertDismissed = false
         
         AlertControllerUtil.completion = completion
@@ -100,15 +173,18 @@ import UIKit
 
         alertController = UIAlertController(
             title: title,
-            message: (countdown > 0 && !autoCompletion) ? makeCountdownMessage(baseMessage: originalMessage, remainingSeconds: remainingSeconds) : message,
+            message: showsCountdownInMessage ? makeCountdownMessage(baseMessage: originalMessage, remainingSeconds: remainingSeconds) : message,
             preferredStyle: .alert
         )
         applyLeftAlignment(
             title: title,
-            message: (countdown > 0 && !autoCompletion) ? makeCountdownMessage(baseMessage: originalMessage, remainingSeconds: remainingSeconds) : message
+            message: showsCountdownInMessage ? makeCountdownMessage(baseMessage: originalMessage, remainingSeconds: remainingSeconds) : message
         )
 
-        let confirmAction = UIAlertAction(title: buttonTitle, style: .default) { _ in
+        let confirmAction = UIAlertAction(
+            title: showsCountdownInButton ? makeCountdownButtonTitle(baseButtonTitle: buttonTitle, remainingSeconds: remainingSeconds) : buttonTitle,
+            style: .default
+        ) { _ in
             isAlertDismissed = true
             actionCancelled = false
             completion?()
@@ -180,6 +256,7 @@ import UIKit
                 }
 
                 confirmAction.isEnabled = true
+                confirmAction.setValue(buttonTitle, forKey: "title")
                 alertController.message = originalMessage
                 applyLeftAlignment(title: title, message: originalMessage)
                 
@@ -188,9 +265,16 @@ import UIKit
                 }
             } else {
                 if !autoCompletion {
-                    let countdownMessage = makeCountdownMessage(baseMessage: originalMessage, remainingSeconds: remainingSeconds)
-                    alertController.message = countdownMessage
-                    applyLeftAlignment(title: title, message: countdownMessage)
+                    if showsCountdownInButton {
+                        confirmAction.setValue(
+                            makeCountdownButtonTitle(baseButtonTitle: buttonTitle, remainingSeconds: remainingSeconds),
+                            forKey: "title"
+                        )
+                    } else {
+                        let countdownMessage = makeCountdownMessage(baseMessage: originalMessage, remainingSeconds: remainingSeconds)
+                        alertController.message = countdownMessage
+                        applyLeftAlignment(title: title, message: countdownMessage)
+                    }
                 }
             }
         }

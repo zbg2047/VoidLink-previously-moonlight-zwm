@@ -11,7 +11,17 @@
 
 #import "AppDelegate.h"
 #import "MainFrameViewController.h"
+#import "StreamFrameViewController.h"
+#import "SceneDelegate.h"
 #import "VoidLink-Swift.h"
+#import "TemporaryHost.h"
+#import "TemporaryApp.h"
+
+#if TARGET_OS_TV
+@interface AppDelegate ()
+@property (nonatomic, strong) TemporarySettings *tvOSInitialSettingsSnapshot;
+@end
+#endif
 
 @implementation AppDelegate
 
@@ -29,45 +39,51 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 
 #pragma mark - UISceneSession lifecycle
 
-- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession options:(UISceneConnectionOptions *)options API_AVAILABLE(ios(13.0)){
-    return [[UISceneConfiguration alloc] initWithName:@"Default Configuration" sessionRole:connectingSceneSession.role];
+- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession options:(UISceneConnectionOptions *)options API_AVAILABLE(ios(13.0), tvos(13.0)){
+    UISceneConfiguration *configuration = [[UISceneConfiguration alloc] initWithName:@"Default Configuration" sessionRole:connectingSceneSession.role];
+    configuration.delegateClass = SceneDelegate.class;
+    return configuration;
 }
 
-- (void)application:(UIApplication *)application didDiscardSceneSessions:(NSSet<UISceneSession *> *)sceneSessions API_AVAILABLE(ios(13.0)){
+- (void)application:(UIApplication *)application didDiscardSceneSessions:(NSSet<UISceneSession *> *)sceneSessions API_AVAILABLE(ios(13.0), tvos(13.0)){
 }
 
 
 #if !TARGET_OS_TV
 
-/*
-// orietation limitatioin test
 - (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window {
-    UIViewController *topController = window.rootViewController;
-    while (topController.presentedViewController) {
-        topController = topController.presentedViewController;
-    }
-    return [topController supportedInterfaceOrientations];
-}
-*/
+    DataManager *dataMan = [[DataManager alloc] init];
+    Settings *currentSettings = [dataMan retrieveSettings];
 
-/*
-- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window {
-    NSLog(@"orientation limit");
-        return UIInterfaceOrientationMaskLandscape;
+    if (currentSettings.displayRotationMode == DisplayRotationModeAlways) return UIInterfaceOrientationMaskAll;
+    if (currentSettings.displayRotationMode == DisplayRotationModeDisconnected) {
+        if (PublicUtils.isIPhone) {
+            UIInterfaceOrientationMask streamMask = [StreamFrameViewController sharedInstance].streamOrientationMask;
+            if (streamMask != 0) return streamMask;
+        }
+        return UIInterfaceOrientationMaskAll;
+    }
+
+    return PublicUtils.isIPhone
+        ? UIInterfaceOrientationMaskLandscape
+        : [PublicUtils getCurrentOrientationForWindow:window];
 }
-*/
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     // Override point for command tool customization after application launch (works only when user default is nil)
     [CommandManager presetDefaultCommands];
     [GenericUtils installSegmentedControlPreviousSelectionTracking];
     [IAPManager shared];
+    [IAPManager refreshPurchaseCache];
+#if DEBUG && VOIDLINK_EASYTIER_PROBE
+    // Network discovery now owns the debug private-network session.
+#endif
     
     // For iOS 12 and below, we need to manually create the window
     if (@available(iOS 13.0, *)) {
         // Scene delegate will handle window creation
     } else {
-        self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+        self.window = [[UIWindow alloc] initWithFrame:[[PublicUtils currentScreen] bounds]];
         
         NSString *storyboardName;
         if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
@@ -90,6 +106,41 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 - (void)application:(UIApplication *)application performActionForShortcutItem:(UIApplicationShortcutItem *)shortcutItem completionHandler:(void (^)(BOOL succeeded))completionHandler {
     _pcUuidToLoad = (NSString*)[shortcutItem.userInfo objectForKey:@"UUID"];
     _shortcutCompletionHandler = completionHandler;
+}
+#endif
+
+#if TARGET_OS_TV
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    [CommandManager presetDefaultCommands];
+    [GenericUtils installSegmentedControlPreviousSelectionTracking];
+    [PublicUtils installTextFieldControllerUserInteractionTracking];
+    [PublicUtils changeDefaultSettingsForView:nil];
+    [PublicUtils updatePartialSettings];
+    [PublicUtils updateSpecificSetting];
+    [IAPManager shared];
+    [IAPManager refreshPurchaseCache];
+
+    // tvOS mounts the settings view lazily when its reveal menu first opens.
+    // Capture the persisted defaults so the first presentation can use the snapshot.
+    DataManager *dataManager = [[DataManager alloc] init];
+    self.tvOSInitialSettingsSnapshot = [dataManager getSettings];
+    return YES;
+}
+
+- (TemporarySettings *)consumeTvOSInitialSettingsSnapshot {
+    TemporarySettings *snapshot = self.tvOSInitialSettingsSnapshot;
+    self.tvOSInitialSettingsSnapshot = nil;
+    return snapshot;
+}
+
+- (TemporarySettings *)peekTvOSInitialSettingsSnapshot {
+    return self.tvOSInitialSettingsSnapshot;
+}
+
+- (void)refreshTvOSInitialSettingsSnapshot:(TemporarySettings *)snapshot {
+    if (self.tvOSInitialSettingsSnapshot != nil) {
+        self.tvOSInitialSettingsSnapshot = snapshot;
+    }
 }
 #endif
 
@@ -118,14 +169,26 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 - (void)applicationWillTerminate:(UIApplication *)application
 {
     // Saves changes in the application's managed object context before the application terminates.
+#if DEBUG && VOIDLINK_EASYTIER_PROBE
+#endif
     [self saveContext];
 }
 
 - (void)saveContext
 {
+    [self saveContextWaiting:NO];
+}
+
+- (void)saveContextSynchronously
+{
+    [self saveContextWaiting:YES];
+}
+
+- (void)saveContextWaiting:(BOOL)wait
+{
     NSManagedObjectContext *managedObjectContext = [self managedObjectContext];
     if (managedObjectContext != nil) {
-        [managedObjectContext performBlock:^{
+        void (^save)(void) = ^{
             if (![managedObjectContext hasChanges]) {
                 return;
             }
@@ -138,7 +201,12 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
             NSData* dbData = [NSData dataWithContentsOfURL:[[[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask] lastObject] URLByAppendingPathComponent:DB_NAME]];
             [[NSUserDefaults standardUserDefaults] setObject:dbData forKey:DB_NAME];
 #endif
-        }];
+        };
+        if (wait) {
+            [managedObjectContext performBlockAndWait:save];
+        } else {
+            [managedObjectContext performBlock:save];
+        }
     }
 }
 
@@ -196,16 +264,54 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
     
     // We must ensure the persistent store is ready to opened
     [self preparePersistentStore];
+
+    if (![HostDisplayStoreCompatibility prepareStoreAtURL:[self getStoreURL]
+                                                    type:storeType
+                                                   model:[self managedObjectModel]
+                                                   error:&error]) {
+        Log(LOG_E, @"Unable to upgrade host display settings: %@", error);
+        _persistentStoreCoordinator = nil;
+        return nil;
+    }
     
-    if (![_persistentStoreCoordinator addPersistentStoreWithType:storeType configuration:nil URL:[self getStoreURL] options:options error:&error]) {
-        // Log the error
+    NSPersistentStore *store =
+    [_persistentStoreCoordinator addPersistentStoreWithType:storeType
+                                              configuration:nil
+                                                        URL:[self getStoreURL]
+                                                    options:options
+                                                      error:&error];
+    
+    if (store == nil) {
         Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
         
-        // Drop the database
+        // Old database is incompatible. Remove both the cached copy
+        // and the NSUserDefaults backup on tvOS.
         [self dropDatabase];
         
-        // Try again
-        return [self persistentStoreCoordinator];
+        // The store file no longer exists now.
+        // Retry with the current managed object model.
+        // Core Data will create a brand-new empty store automatically.
+        error = nil;
+        
+        store =
+        [_persistentStoreCoordinator addPersistentStoreWithType:storeType
+                                                  configuration:nil
+                                                            URL:[self getStoreURL]
+                                                        options:options
+                                                          error:&error];
+        
+        if (store == nil) {
+            Log(LOG_E,
+                @"Failed to create fresh database: %@, %@",
+                error,
+                [error userInfo]);
+            
+            // Never return a coordinator with zero persistent stores.
+            _persistentStoreCoordinator = nil;
+            return nil;
+        }
+        
+        Log(LOG_I, @"Created fresh database using current Core Data model");
     }
     
     return _persistentStoreCoordinator;

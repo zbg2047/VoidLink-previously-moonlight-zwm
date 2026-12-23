@@ -16,12 +16,16 @@
 #import "StreamManager.h"
 #import "SceneDelegate.h"
 #import "ControllerSupport.h"
-#import "DataManager.h"
+#import "AppDelegate.h"
+#import "TemporaryHost.h"
+#import "TemporaryApp.h"
 #import "PaddedLabel.h"
 #import "ImGuiRenderer.h"
 #import "MetalVideoRenderer.h"
+#if !TARGET_OS_TV
 #import "CustomEdgeSlideGestureRecognizer.h"
 #import "CustomTapGestureRecognizer.h"
+#endif
 #import "LocalizationHelper.h"
 #import "VoidLink-Swift.h"
 #import "NativeTouchPointer.h"
@@ -77,10 +81,31 @@ static NSString* VLTerminationHintForErrorCode(int errorCode) {
 }
 
 
-@interface StreamFrameViewController () <ToolboxSpecialEntryDelegate, OnScreenFunctionalWidgetDelegate, AbstractGamepadOverlayCloseButtonDelegate>
+@interface StreamFrameViewController () <ToolboxSpecialEntryDelegate, OnScreenFunctionalWidgetDelegate
+#if !TARGET_OS_TV
+, AbstractGamepadOverlayCloseButtonDelegate
+#endif
+>
 @end
 
 static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil;
+
+/// Scroll view hosting the stream view. When the stream view is moved or zoomed (magnifier, pinch zoom, portrait
+/// stream position), parts of the screen are no longer covered by it; touches there are still given to the stream
+/// view so touch input works across the whole screen.
+@interface StreamContainerScrollView : UIScrollView
+@end
+
+@implementation StreamContainerScrollView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hitView = [super hitTest:point withEvent:event];
+    if (hitView == self && [self.delegate respondsToSelector:@selector(viewForZoomingInScrollView:)]) {
+        UIView *contentView = [self.delegate viewForZoomingInScrollView:self];
+        if (contentView.superview == self && contentView.userInteractionEnabled && !contentView.hidden) return contentView;
+    }
+    return hitView;
+}
+@end
 
 @implementation StreamFrameViewController {
     ControllerSupport *_controllerSupport;
@@ -90,17 +115,39 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     NSTimer *_statsUpdateTimer;
     PaddedLabel *_overlayView;
     PaddedLabel *_transientHUDView;
-    UITapGestureRecognizer *_menuTapGestureRecognizer;
-    UITapGestureRecognizer *_menuDoubleTapGestureRecognizer;
-    UITapGestureRecognizer *_playPauseTapGestureRecognizer;
+    NSUInteger _transientHUDGeneration;
+    NSArray<NSLayoutConstraint *> *_transientHUDPositionConstraints;
+    ToolboxViewController* toolBoxViewController;
+#if !TARGET_OS_TV
+    FloatingKeyboardButton* _floatingKeyboardButton;
+    BOOL _streamOrientationLockEnded;
+    BOOL _streamConnected;
+    StreamViewOnboarding *_streamOnboarding;
+    NSString *_onboardingWidgetProfileName;
+    BOOL _onboardingWidgetProfileEmbedsDefaultLayout;
+    BOOL _onboardingStartRetryScheduled;
+    BOOL _restartWidgetOnboardingRequested;
+    BOOL _preparingWidgetOnboardingRestart;
+    BOOL _onboardingWidgetProfileReloadPending;
+    BOOL _pendingKeyboardMouseConnectionTip;
+    BOOL _pendingKeyboardMouseStreamingTip;
+#endif
+    CGPoint _appliedRestingOffset; // last portrait stream position applied at 1x
+    CGPoint _appliedVirtualStreamOffset; // virtual zero in unzoomed content coordinates
+    BOOL _updatingVirtualStreamOffset;
+    BOOL _streamViewportTransitioning;
+    NSUInteger _magnifierRestoreGeneration;
     uint16_t overlayLevel;
     UILabel *_stageLabel;
     UILabel *_tipLabel;
     UIActivityIndicatorView *_spinner;
-    StreamView *_streamView;
     BOOL _magnifierViewportInteractionActive;
     BOOL _userIsInteracting;
     bool viewIsBeingResized;
+    WidgetCanvasView *_widgetCanvas;
+    WidgetCanvasView *_embeddedWidgetCanvas;
+    BOOL _independentLayoutSwitchPending;
+    BOOL _independentLayoutReloadScheduled;
     bool previousOnScreenWidgetEnabled;
     CGSize _keyboardSize;
     PlotMetrics _decodeMetrics;
@@ -108,6 +155,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     PlotMetrics _frameQueueMetrics;
     UIWindow *_extWindow;
     UIView *_streamVideoRenderView;
+    BOOL _externalDisplayRoutingActive;
     /*
      * View architecture of this viewController:
      * self.view (named `streamFrameTopLayerView` in StreamView.m, where slide & tap gestures, and onScreenControls & OnScreenWidgetView buttons are registered)
@@ -115,25 +163,22 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
      *     - streamVideoRenderView (where stream view is rendered)
      */
     UIWindow *_deviceWindow;
-    dispatch_block_t _delayedRemoveExtScreen;
+    NSUInteger _viewResizeGeneration;
     VideoDecoderRenderer *_videoRenderer;
     BOOL _isRestoringFromPiP;
     SafeTimer* safeTimer;
+    MotionHandler *_motionHandler;
 
 #if !TARGET_OS_TV
     CustomEdgeSlideGestureRecognizer *_slideToSettingsRecognizer;
     CustomEdgeSlideGestureRecognizer *_slideToToolboxRecognizer;
     CustomTapGestureRecognizer *_oscLayoutTapRecoginizer;
     LayoutOnScreenControlsViewController *_layoutOnScreenControlsVC;
-    ToolboxViewController* toolBoxViewController;
-    MicHandler* micHandler;
-    MotionHandler *_motionHandler;
 
-    
-#else
-    UITapGestureRecognizer *_menuTapGestureRecognizer;
-    UITapGestureRecognizer *_menuDoubleTapGestureRecognizer;
-    UITapGestureRecognizer *_playPauseTapGestureRecognizer;
+#endif
+    MicHandler* micHandler;
+#if TARGET_OS_TV
+    BOOL _tvMicStopped;
 #endif
 
 }
@@ -208,7 +253,8 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     }
 }
 
-- (BOOL)isFirstStreaming {
+- (BOOL)needsFirstStreamingTip {
+    if(!PublicUtils.isRunningOnMacAsiPadApp) return false;
     NSString *key = @"hasStreamedBefore";
     BOOL streamedBefore = [[NSUserDefaults standardUserDefaults] boolForKey:key];
 
@@ -242,7 +288,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         if (@available(iOS 15.0, *)) {
             self.pipContentSource = [[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:streamLayer playbackDelegate:(id<AVPictureInPictureSampleBufferPlaybackDelegate>)self];
             self.pipController = [[AVPictureInPictureController alloc] initWithContentSource:self.pipContentSource];
+#if !TARGET_OS_TV
             self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
+#endif
         } else {
             Log(LOG_E, @"PiP not fully supported on this device.");
             return;
@@ -289,6 +337,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)prepareGameProfileSelector{
+#if TARGET_OS_TV
+    return;
+#else
     if(true){
         /* sets a reference to the correct 'LayoutOnScreenControlsViewController' depending on whether the user is on an iPhone or iPad */
         // _layoutOnScreenControlsVC = [[LayoutOnScreenControlsViewController alloc] init];
@@ -305,6 +356,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         _layoutOnScreenControlsVC.view.backgroundColor = UIColor.clearColor;
         _layoutOnScreenControlsVC.modalPresentationStyle = UIModalPresentationOverCurrentContext;
     }
+#endif
     //NSLog(@"in osc frameview gestures: %d", (uint32_t)[self.view.gestureRecognizers count]);
     //NSLog(@"in osc streamview gestures: %d", (uint32_t)[_streamView.gestureRecognizers count]);
 }
@@ -325,15 +377,187 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     toolBoxViewController.specialEntries = [oldToolboxVC.specialEntries mutableCopy];
     if(hideWidgetLayoutToolEntry) [toolBoxViewController.specialEntries removeObject:@"widgetLayoutTool"];
     toolBoxViewController.modalPresentationStyle = UIModalPresentationOverCurrentContext;
-    if([GenericUtils isFirstOpeningNewToolbox]){
-        [GenericUtils handleFirstOpeningNewToolboxIn:self handler:^{
-            [self presentViewController:self->toolBoxViewController animated:YES completion:^{}];
+#if !TARGET_OS_TV
+    StreamViewOnboarding *onboarding = _streamOnboarding.awaitingToolbox ? _streamOnboarding : nil;
+    if (onboarding) {
+        [self presentViewController:toolBoxViewController animated:YES completion:^{
+            [onboarding toolboxDidOpen:self->toolBoxViewController];
         }];
+        return;
     }
-    else [self presentViewController:toolBoxViewController animated:YES completion:^{}];
+#endif
+    [self presentViewController:toolBoxViewController animated:YES completion:^{}];
 }
 
+#pragma mark - StreamView Onboarding
+
+#if !TARGET_OS_TV
+- (void)restartStreamWidgetOnboarding {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self restartStreamWidgetOnboarding]; });
+        return;
+    }
+    if (!_streamConnected || _preparingWidgetOnboardingRestart || _onboardingWidgetProfileReloadPending || !self.view.window ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        self.presentedViewController || self.mainFrameViewcontroller.settingsViewExpanded) return;
+
+    [_streamView saveStreamingGameProfileChanges];
+    OSCProfilesManager *manager = [OSCProfilesManager sharedManager:CGRectZero];
+    NSArray *cachedProfiles = _layoutOnScreenControlsVC.profileSelectorViewController.profiles;
+    if (cachedProfiles.count == 0) cachedProfiles = manager.currentProfiles;
+    NSString *name = _onboardingWidgetProfileName ?: _oscProfile.name;
+    BOOL switchToDefault = ![name isEqualToString:@"Default"] && ![name isEqualToString:@"Pencil Pro"];
+    NSString *targetName = switchToDefault ? @"Default" : name;
+    OSCProfile *target = nil;
+    NSUInteger targetIndex = NSNotFound;
+    for (NSUInteger index = 0; index < cachedProfiles.count; index++) {
+        OSCProfile *candidate = cachedProfiles[index];
+        if ([candidate.name isEqualToString:targetName]) { target = candidate; targetIndex = index; break; }
+    }
+    if (!target || ![StreamViewOnboarding prepareWidgetRestartForProfileName:target.name
+                                                     embedWithDefaultLayout:target.embedWithDefaultLayout inView:self.view]) return;
+    _streamOnboarding.dismissalHandler = nil;
+    [_streamOnboarding dismiss];
+    _streamOnboarding = nil;
+    if (switchToDefault) {
+        // Match selector activation, using the cached row rather than assuming Default is row zero.
+        for (OSCProfile *profile in cachedProfiles) profile.isSelected = profile == target;
+        [manager setProfileToSelected:(uint32_t)targetIndex];
+    }
+    _restartWidgetOnboardingRequested = YES;
+    _preparingWidgetOnboardingRestart = YES;
+    [OnScreenWidgetView disableFolderAnimationFor:2];
+    [self reConfigStreamViewRealtimeAndReloadSettings:NO reloadOnscreenWidgets:YES cachedProfile:target];
+}
+
+- (void)startStreamOnboardingIfNeeded {
+    [self updateGamepadOverlayVisibilityForOnboarding];
+    if (PublicUtils.isRunningOnMacAsiPadApp || !_streamConnected ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        !self.view.window || _streamOnboarding.superview || _onboardingWidgetProfileReloadPending || _preparingWidgetOnboardingRestart) return;
+    __weak typeof(self) weakSelf = self;
+    if (self.presentedViewController || self.mainFrameViewcontroller.settingsViewExpanded) {
+        // A profile picker/reveal animation can still be closing when reload finishes.
+        if (!_onboardingStartRetryScheduled) {
+            _onboardingStartRetryScheduled = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                typeof(self) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf->_onboardingStartRetryScheduled = NO;
+                [strongSelf startStreamOnboardingIfNeeded];
+            });
+        }
+        return;
+    }
+    _streamOnboarding = [StreamViewOnboarding installOn:self.view
+                                         settingsEdge:_slideToSettingsRecognizer.edges
+                                             distance:_slideToSettingsRecognizer.normalizedThresholdDistance
+                                            tolerance:_slideToSettingsRecognizer.edgeTolerance
+                                    widgetProfileName:_onboardingWidgetProfileName
+                       widgetProfileEmbedsDefaultLayout:_onboardingWidgetProfileEmbedsDefaultLayout
+                                    restartingWidgets:_restartWidgetOnboardingRequested
+                                        closeSettings:^{
+        [weakSelf.mainFrameViewcontroller closeSettingViewAnimated:YES];
+    }];
+    _restartWidgetOnboardingRequested = NO;
+    _streamOnboarding.widgetsCompletionHandler = ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSString *completionText = [LocalizationHelper localizedStringForKey:@"Widget tutorial completed."];
+        [strongSelf updateTransientHUDText:completionText position:TransientHUDPositionCenter];
+        strongSelf->_transientHUDView.numberOfLines = 1;
+        strongSelf->_transientHUDView.adjustsFontSizeToFitWidth = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            typeof(self) currentSelf = weakSelf;
+            if (currentSelf && [currentSelf->_transientHUDView.text isEqualToString:completionText]) {
+                [currentSelf updateTransientHUDText:nil];
+            }
+        });
+    };
+    _streamOnboarding.dismissalHandler = ^{
+        // Profile reloads may replace this overlay in the same run-loop turn. Give
+        // the next eligible touch lesson priority over any queued hardware tip.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!strongSelf->_streamOnboarding.superview) strongSelf->_streamOnboarding = nil;
+            [strongSelf startStreamOnboardingIfNeeded];
+            [strongSelf updateGamepadOverlayVisibilityForOnboarding];
+        });
+    };
+    [self updateGamepadOverlayVisibilityForOnboarding];
+    if (!_streamOnboarding.superview) [self presentPendingKeyboardMouseTipIfReady];
+}
+
+- (void)checkConnectedKeyboardMouseTip {
+    if (PublicUtils.isRunningOnMacAsiPadApp) return;
+    if ([ControllerSupport hasKeyboardOrMouse]) _pendingKeyboardMouseConnectionTip = YES;
+}
+
+- (void)presentPendingKeyboardMouseTipIfReady {
+    if (!_streamConnected || _streamOnboarding.superview ||
+        _onboardingWidgetProfileReloadPending || self.presentedViewController ||
+        self.mainFrameViewcontroller.settingsViewExpanded || !self.view.window ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    BOOL connectionTip = _pendingKeyboardMouseConnectionTip;
+    BOOL streamingTip = _pendingKeyboardMouseStreamingTip;
+    _pendingKeyboardMouseConnectionTip = NO;
+    _pendingKeyboardMouseStreamingTip = NO;
+    if ((!connectionTip && !streamingTip) || ![ControllerSupport hasKeyboardOrMouse]) return;
+    if (streamingTip) {
+        // Both requests use the same message; showing one also satisfies first connection.
+        if (connectionTip) (void)[GenericUtils isFirstHardwareKeyboardOrMouseConnection];
+        [self showKeyboardAndMouseStreamingTip];
+    } else if (connectionTip) {
+        [GenericUtils handleKeyboardOrMouseConnectionTipIn:self];
+    }
+}
+
+- (void)streamOnboardingWidgetProfileWillReload:(NSString *)profileName embedWithDefaultLayout:(BOOL)embedWithDefaultLayout widgetsReloaded:(BOOL)widgetsReloaded {
+    _onboardingWidgetProfileReloadPending = YES;
+    if (widgetsReloaded || ![profileName isEqualToString:@"Default"]) _onboardingWidgetProfileName = nil;
+    // Stop the old widget lesson before its views/mapping are replaced.
+    [_streamOnboarding updateWidgetProfileName:profileName embedWithDefaultLayout:embedWithDefaultLayout widgetsReloaded:widgetsReloaded];
+}
+
+- (void)streamOnboardingWidgetProfileDidReload:(NSString *)profileName embedWithDefaultLayout:(BOOL)embedWithDefaultLayout widgetsReloaded:(BOOL)widgetsReloaded {
+    _onboardingWidgetProfileReloadPending = NO;
+    _onboardingWidgetProfileName = [profileName copy];
+    _onboardingWidgetProfileEmbedsDefaultLayout = embedWithDefaultLayout;
+    [_streamOnboarding updateWidgetProfileName:profileName embedWithDefaultLayout:embedWithDefaultLayout widgetsReloaded:widgetsReloaded];
+    if (_preparingWidgetOnboardingRestart) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf->_preparingWidgetOnboardingRestart ||
+                strongSelf->_onboardingWidgetProfileReloadPending ||
+                ![strongSelf->_onboardingWidgetProfileName isEqualToString:profileName]) return;
+            BOOL ready = [StreamViewOnboarding prepareWidgetRestartLayoutInView:strongSelf.view];
+            strongSelf->_preparingWidgetOnboardingRestart = NO;
+            if (ready) [strongSelf startStreamOnboardingIfNeeded];
+            else strongSelf->_restartWidgetOnboardingRequested = NO;
+            [strongSelf updateGamepadOverlayVisibilityForOnboarding];
+        });
+        return;
+    }
+    [self startStreamOnboardingIfNeeded];
+    [self updateGamepadOverlayVisibilityForOnboarding];
+}
+
+- (void)onboardingSettingsDidChangeExpanded:(BOOL)expanded {
+    [_streamOnboarding settingsDidChangeWithExpanded:expanded];
+}
+
+- (void)toolboxEdgeSwiped {
+    if (_streamOnboarding.superview && !_streamOnboarding.awaitingToolbox) return;
+    [self bringUpToolboxMenu];
+}
+#endif
+
+#pragma mark - Stream Gestures
+
 - (void)configGestures{
+#if !TARGET_OS_TV
     _slideToSettingsRecognizer = [[CustomEdgeSlideGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
     _slideToSettingsRecognizer.excludePencilEvent = _oscProfile.disablePencilSlideGestures;
     _slideToSettingsRecognizer.edgeTolerance = _settings.edgeSlidingSensitivity.floatValue;
@@ -344,7 +568,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [self.view addGestureRecognizer:_slideToSettingsRecognizer];
     
     
-    _slideToToolboxRecognizer = [[CustomEdgeSlideGestureRecognizer alloc] initWithTarget:self action:@selector(bringUpToolboxMenu)];
+    _slideToToolboxRecognizer = [[CustomEdgeSlideGestureRecognizer alloc] initWithTarget:self action:@selector(toolboxEdgeSwiped)];
     _slideToToolboxRecognizer.excludePencilEvent = _oscProfile.disablePencilSlideGestures;
     _slideToToolboxRecognizer.edgeTolerance = _settings.edgeSlidingSensitivity.floatValue;
     if(_settings.slideToSettingsScreenEdge.intValue == UIRectEdgeLeft) _slideToToolboxRecognizer.edges = UIRectEdgeRight;
@@ -361,11 +585,12 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         _oscLayoutTapRecoginizer.tapDownTimeThreshold = 0.2;
         _oscLayoutTapRecoginizer.delaysTouchesBegan = NO;
         _oscLayoutTapRecoginizer.delaysTouchesEnded = NO;
-        if(_settings.touchMode.intValue == AbsoluteTouch) _oscLayoutTapRecoginizer.immediateTriggering = true; // make immediate triggering on for absolute touch mode
+        if(_settings.touchMode.intValue == TouchModeAbsolute) _oscLayoutTapRecoginizer.immediateTriggering = true; // make immediate triggering on for absolute touch mode
         [self.view addGestureRecognizer:_oscLayoutTapRecoginizer];
         _oscLayoutTapRecoginizer.touchCapturingView = _streamView;
     }
     */
+#endif
 }
 
 - (BOOL)currentProfileContainsMagnifierWidget {
@@ -445,20 +670,205 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     }
 
     BOOL interactionEnabled = _magnifierViewportInteractionActive;
-    if (@available(iOS 17.0, *)) {
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+#if !TARGET_OS_TV
         _scrollView.allowsKeyboardScrolling = false;
+#endif
     }
     _scrollView.scrollEnabled = interactionEnabled;
     _scrollView.panGestureRecognizer.enabled = interactionEnabled;
+#if !TARGET_OS_TV
     _scrollView.pinchGestureRecognizer.enabled = interactionEnabled;
+#endif
+}
+
+#pragma mark - Virtual stream offset and portrait position
+
+- (BOOL)usesHalfFoldPortraitStreamOrigin {
+#if TARGET_OS_TV
+    return NO;
+#else
+    return PublicUtils.isIPhone && PublicUtils.isFoldableRAMCached &&
+        PublicUtils.hingeStatus == VLHingeStatusPartiallyOpen &&
+        UIInterfaceOrientationIsPortrait(self.view.window.windowScene.interfaceOrientation);
+#endif
+}
+
+// Both portrait positioning and magnifier persistence are relative to this zero.
+// UIScrollView itself still receives absolute content coordinates.
+- (CGPoint)virtualStreamViewOffsetForScale:(CGFloat)scale {
+    // UIKit can publish the new orientation before the video viewport is resized.
+    if (_streamViewportTransitioning) {
+        return CGPointMake(_appliedVirtualStreamOffset.x * scale, _appliedVirtualStreamOffset.y * scale);
+    }
+#if TARGET_OS_TV
+    return CGPointZero;
+#else
+    if (![self usesHalfFoldPortraitStreamOrigin] || !_streamView) {
+        return CGPointZero;
+    }
+    CGSize size = self.view.bounds.size;
+    CGFloat aspect = _streamView.streamAspectRatio;
+    CGFloat videoHeight = aspect > 0 ? MIN(size.height, size.width / aspect) : [_streamView getVideoAreaSize].height;
+    // At 1x the video is centered inside StreamView. Scroll that top letterbox
+    // away; after zooming the same reference point scales with the content.
+    CGFloat top = MAX(0, (size.height - videoHeight) * 0.5f);
+    return CGPointMake(0, top * scale);
+#endif
+}
+
+// Temporary diagnostics: model/presentation geometry, not stream image content.
+- (void)logStreamViewport:(NSString *)event {
+#if !TARGET_OS_TV
+    if (!PublicUtils.isIPhone || !PublicUtils.isFoldableRAMCached || !self.isViewLoaded) return;
+    CGRect fittedVideo = StreamInputGeometryMake(_streamView.bounds, _streamView.streamAspectRatio).videoRect;
+    CGRect visibleVideo = [_streamView convertRect:fittedVideo toView:self.view];
+    CALayer *presentation = _scrollView.layer.presentationLayer;
+    NSLog(@"[StreamViewport] %@ gen=%lu transition=%d orientation=%ld hinge=%ld view=%@ scrollFrame=%@ scrollBounds=%@ presentationBounds=%@ contentSize=%@ inset=%@ zoom=%.6f offset=%@ virtual=%@ resting=%@ stable=%d",
+          event, (unsigned long)_viewResizeGeneration, _streamViewportTransitioning,
+          (long)self.view.window.windowScene.interfaceOrientation, (long)PublicUtils.hingeStatus,
+          NSStringFromCGRect(self.view.bounds), NSStringFromCGRect(_scrollView.frame),
+          NSStringFromCGRect(_scrollView.bounds), NSStringFromCGRect(presentation ? presentation.bounds : CGRectZero),
+          NSStringFromCGSize(_scrollView.contentSize), NSStringFromUIEdgeInsets(_scrollView.contentInset),
+          _scrollView.zoomScale, NSStringFromCGPoint(_scrollView.contentOffset),
+          NSStringFromCGPoint(_appliedVirtualStreamOffset), NSStringFromCGPoint(_appliedRestingOffset),
+          [self streamVirtualOffsetGeometryIsStable]);
+    NSLog(@"[StreamViewport] %@ streamFrame=%@ streamBounds=%@ streamTransform=%@ renderFrame=%@ renderBounds=%@ fittedVideo=%@ videoInWindow=%@ intersectsWindow=%d displayLayerFrame=%@ metalFrame=%@",
+          event, NSStringFromCGRect(_streamView.frame), NSStringFromCGRect(_streamView.bounds),
+          NSStringFromCGAffineTransform(_streamView.transform), NSStringFromCGRect(_streamVideoRenderView.frame),
+          NSStringFromCGRect(_streamVideoRenderView.bounds), NSStringFromCGRect(fittedVideo),
+          NSStringFromCGRect(visibleVideo), CGRectIntersectsRect(visibleVideo, self.view.bounds),
+          NSStringFromCGRect(_streamMan.videoRenderer.displayLayer.frame), NSStringFromCGRect(self.metalViewController.view.frame));
+    if (_streamMan.videoRenderer.displayLayer) {
+        CGRect renderedVideo = [_streamVideoRenderView convertRect:_streamMan.videoRenderer.displayLayer.frame toView:self.view];
+        NSLog(@"[StreamViewport] %@ renderedVideoInWindow=%@ renderedIntersectsWindow=%d", event,
+              NSStringFromCGRect(renderedVideo), CGRectIntersectsRect(renderedVideo, self.view.bounds));
+    }
+#endif
+}
+
+- (BOOL)streamVirtualOffsetGeometryIsStable {
+    if (_streamViewportTransitioning || !_scrollView || _streamView.superview != _scrollView) return NO;
+    CGSize size = self.view.bounds.size;
+    return size.width > 0 && size.height > 0 &&
+        CGSizeEqualToSize(_scrollView.bounds.size, size) && CGSizeEqualToSize(_streamView.bounds.size, size);
+}
+
+- (void)refreshVirtualStreamViewOffset {
+    if (_updatingVirtualStreamOffset || ![self streamVirtualOffsetGeometryIsStable]) return;
+    CGPoint origin = [self virtualStreamViewOffsetForScale:1.0f];
+    if (CGPointEqualToPoint(origin, _appliedVirtualStreamOffset)) return;
+    [self logStreamViewport:@"virtual-before"];
+    _updatingVirtualStreamOffset = YES;
+    BOOL wasResting = [self isStreamViewAtRest];
+    CGFloat zoom = _scrollView.zoomScale;
+    CGPoint offset = _scrollView.contentOffset;
+    offset.x += (origin.x - _appliedVirtualStreamOffset.x) * zoom;
+    offset.y += (origin.y - _appliedVirtualStreamOffset.y) * zoom;
+    _appliedVirtualStreamOffset = origin;
+    _appliedRestingOffset = [self restingStreamViewOffset];
+    [self updateMagnifierViewportMetrics];
+    _scrollView.contentOffset = [self clampedMagnifierContentOffset:wasResting ? _appliedRestingOffset : offset];
+    [self syncMagnifierStateFromScrollView];
+    _updatingVirtualStreamOffset = NO;
+    [self logStreamViewport:@"virtual-after"];
+}
+
+- (void)streamVirtualOffsetGeometryChanged:(NSNotification *)notification {
+    if (notification.object != self.viewIfLoaded.window) return;
+    [self logStreamViewport:notification.name];
+    [self refreshVirtualStreamViewOffset];
+    // Hinge/scene callbacks may precede UIKit's final orientation/layout update.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.isViewLoaded && self.view.window) [self refreshVirtualStreamViewOffset];
+    });
+}
+
+- (CGPoint)restingStreamViewOffset {
+    CGPoint origin = [self virtualStreamViewOffsetForScale:1.0f];
+    CGPoint adjustment = [self portraitStreamPositionAdjustment];
+    return CGPointMake(origin.x + adjustment.x, origin.y + adjustment.y);
+}
+
+// "Portrait Stream Position" (Others): in portrait, the unzoomed stream is moved up (+) or down (-) by a percentage
+// of how far it can go before its edge reaches the safe area (camera island / home indicator).
+// The Portrait Stream Position percentage in effect now: 0 in landscape.
+- (CGFloat)portraitStreamOffsetPercent {
+#if TARGET_OS_TV
+    return 0;
+#else
+    if ([self usesHalfFoldPortraitStreamOrigin]) return 0;
+    CGFloat percent = MIN(MAX(_settings.portraitStreamOffset.floatValue, -100.0f), 100.0f);
+    CGSize size = self.view.bounds.size;
+    if (fabs(percent) < 0.5f || size.height <= size.width) return 0;
+    return percent;
+#endif
+}
+
+- (CGPoint)portraitStreamPositionAdjustment {
+#if TARGET_OS_TV
+    return CGPointZero;
+#else
+    CGFloat percent = [self portraitStreamOffsetPercent];
+    CGSize size = self.view.bounds.size;
+    if (percent == 0 || !_streamView) return CGPointZero;
+    CGFloat aspectRatio = _streamView.streamAspectRatio;
+    CGFloat videoHeight = aspectRatio > 0 ? MIN(size.height, size.width / aspectRatio) : [_streamView getVideoAreaSize].height;
+    CGFloat gap = (size.height - videoHeight) / 2;
+    UIEdgeInsets safeArea = self.view.safeAreaInsets;
+    CGFloat maxMove = percent > 0 ? gap - safeArea.top : gap - safeArea.bottom;
+    if (maxMove <= 0) return CGPointZero;
+    return CGPointMake(0, percent / 100.0f * maxMove); // a positive content offset moves the stream up
+#endif
+}
+
+- (void)updatePortraitStreamOffsetPercent:(CGFloat)percent {
+    _settings.portraitStreamOffset = @(MIN(MAX(percent, -100.0f), 100.0f));
+    // Keep the saved preference for other shapes without resetting magnifier pan.
+    if ([self usesHalfFoldPortraitStreamOrigin]) return;
+    if (!self.isViewLoaded || self.view.bounds.size.height <= self.view.bounds.size.width) return;
+    if (![self streamVirtualOffsetGeometryIsStable] || fabs(_scrollView.zoomScale - 1.0f) > 0.001f) return;
+    _appliedRestingOffset = [self restingStreamViewOffset];
+    _scrollView.contentOffset = _appliedRestingOffset;
+    [self syncMagnifierStateFromScrollView];
+}
+
+- (BOOL)isStreamViewAtRest {
+    if (!_scrollView || fabs(_scrollView.zoomScale - 1.0f) > 0.001f) return NO;
+    CGPoint offset = _scrollView.contentOffset;
+    BOOL atZero = fabs(offset.x - _appliedVirtualStreamOffset.x) <= 0.5f &&
+                  fabs(offset.y - _appliedVirtualStreamOffset.y) <= 0.5f;
+    BOOL atResting = fabs(offset.x - _appliedRestingOffset.x) <= 0.5f && fabs(offset.y - _appliedRestingOffset.y) <= 0.5f;
+    return atZero || atResting;
+}
+
+// Applies the portrait stream position unless the magnifier has moved or zoomed the stream.
+- (void)applyRestingStreamViewOffsetIfAtRest {
+    if (![self streamVirtualOffsetGeometryIsStable]) return;
+    [self refreshVirtualStreamViewOffset];
+    if (![self isStreamViewAtRest]) return;
+    _appliedRestingOffset = [self restingStreamViewOffset];
+    _scrollView.contentOffset = _appliedRestingOffset;
+    [self syncMagnifierStateFromScrollView];
+}
+
+// Profile offsets are relative to virtual zero. A resting portrait position
+// remains zero, preserving the existing saved-profile contract.
+- (CGPoint)persistableMagnifierContentOffset {
+    [self refreshVirtualStreamViewOffset];
+    if ([self isStreamViewAtRest]) return CGPointZero;
+    CGPoint origin = [self virtualStreamViewOffsetForScale:_streamViewMagnifierZoomScale];
+    return CGPointMake(_streamViewMagnifierContentOffset.x - origin.x,
+                       _streamViewMagnifierContentOffset.y - origin.y);
 }
 
 - (void)resetMagnifierTransformState {
+    _appliedVirtualStreamOffset = [self virtualStreamViewOffsetForScale:1.0f];
     if (_scrollView) {
         [_scrollView setZoomScale:1.0f animated:NO];
-        _scrollView.contentOffset = CGPointZero;
+        _scrollView.contentOffset = _appliedVirtualStreamOffset;
     }
-    _streamViewMagnifierContentOffset = CGPointZero;
+    _streamViewMagnifierContentOffset = _appliedVirtualStreamOffset;
     _streamViewMagnifierZoomScale = 1.0f;
     _magnifierViewportInteractionActive = NO;
 }
@@ -471,10 +881,11 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         return;
     }
 
-    if (!_scrollView || _streamView.superview != _scrollView) {
+    if (![self streamVirtualOffsetGeometryIsStable]) {
         return;
     }
 
+    [self refreshVirtualStreamViewOffset];
     CGFloat previousZoomScale = MAX(_scrollView.zoomScale, _scrollView.minimumZoomScale);
     CGPoint visibleCenter = CGPointMake(_scrollView.contentOffset.x + CGRectGetWidth(_scrollView.bounds) * 0.5f,
                                         _scrollView.contentOffset.y + CGRectGetHeight(_scrollView.bounds) * 0.5f);
@@ -501,7 +912,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 - (void)handleScrollPan:(UIPanGestureRecognizer *)gesture {
     switch (gesture.state){
         case UIGestureRecognizerStateEnded:
-            if(_oscProfile.touchMode == AbsoluteTouch && _scrollView.zoomScale < 1.0) [self resetMagnifierStreamViewWithAnimated:true];
+            if(_oscProfile.touchMode == TouchModeAbsolute && _scrollView.zoomScale < 1.0) [self resetMagnifierStreamViewWithAnimated:true];
             break;
         default:
             break;
@@ -512,8 +923,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     BOOL shouldWrapInScrollView = [self shouldWrapStreamViewInScrollView];
 
     if (shouldWrapInScrollView) {
-        if(!_scrollView) _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
+        if(!_scrollView) _scrollView = [[StreamContainerScrollView alloc] initWithFrame:self.view.frame];
+#if !TARGET_OS_TV
         _scrollView.scrollsToTop = false;
+#endif
         _scrollView.frame = self.view.bounds;
         _scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 #if !TARGET_OS_TV
@@ -548,6 +961,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         [_scrollView setZoomScale:_streamViewMagnifierZoomScale animated:NO];
         _scrollView.contentOffset = _streamViewMagnifierContentOffset;
         [self updateMagnifierViewportMetrics];
+        [self refreshVirtualStreamViewOffset];
         [self syncMagnifierStateFromScrollView];
     }
     else{
@@ -567,6 +981,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 // key implementation of reconfiguring streamview after realtime setting menu is closed.
 - (void)reConfigStreamViewRealtimeAndReloadSettings:(BOOL)reloadSettings reloadOnscreenWidgets:(BOOL)reloadOnscreenWidgets{
+    [self reConfigStreamViewRealtimeAndReloadSettings:reloadSettings reloadOnscreenWidgets:reloadOnscreenWidgets cachedProfile:nil];
+}
+
+- (void)reConfigStreamViewRealtimeAndReloadSettings:(BOOL)reloadSettings reloadOnscreenWidgets:(BOOL)reloadOnscreenWidgets cachedProfile:(OSCProfile *)cachedProfile {
     //[self.view removeGestureRecognizer:]
     //first, remove all gesture recognizers:
     for (UIGestureRecognizer *recognizer in _streamView.gestureRecognizers) {
@@ -579,7 +997,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     if (reloadSettings) {
         _settings = [[[DataManager alloc] init] getSettings];  //StreamFrameViewController retrieve the settings here.
     }
-    _oscProfile = [[OSCProfilesManager sharedManager:CGRectZero] getSelectedProfile];
+    _oscProfile = cachedProfile ?: [[OSCProfilesManager sharedManager:CGRectZero] getSelectedProfile];
     
     overlayLevel = _settings.statsOverlayLevel.intValue;
     [self setupOverlayView];
@@ -589,13 +1007,19 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [self updateToolboxSpecialEntries];
     [self configGestures];
     [self configZoomGestureAndAddStreamView];
+    [self applyRestingStreamViewOffsetIfAtRest];
     [self->_streamView disableOnScreenControls]; //don't know why but this must be called outside the streamview class, just put it here. execute in streamview class cause hang
-    [self.mainFrameViewcontroller reloadStreamConfig]; // reload streamconfig
+    [self.mainFrameViewcontroller reloadStreamConfig:nil]; // reload streamconfig
     
+#if TARGET_OS_TV
+    if (_micStreamInitialized && !_tvMicStopped && _settings.redirectMic) [micHandler startTapping];
+    else [micHandler stopTappingWithStopEngine:YES];
+#else
     if([MicHandler permissionGranted] && _settings.redirectMic){
         [micHandler startTapping];
     }
     else [micHandler stopTappingWithStopEngine:false];
+#endif
     
     Connection.muteInBackground = _settings.muteInBackground;
     
@@ -648,7 +1072,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
     // Ensure views are layered correctly
     // Metal view should be at the bottom for video rendering
-    if (self.metalViewController && self.metalViewController.view.superview) {
+    if (self.metalViewController.view.superview == self.view) {
         [self.view sendSubviewToBack:self.metalViewController.view];
     }
     // StreamView should also be at the back so OSC CALayers on self.view show
@@ -660,6 +1084,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         [self.view bringSubviewToFront:self.imguiView.mtkView];
     }
     
+#if !TARGET_OS_TV
+    [self updateFloatingKeyboardButton];
+#endif
+    
     // [self pauseTimer];
     if(_settings.sendDummyEvent){
         if(!safeTimer) [self setupTimer];
@@ -668,6 +1096,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     else [safeTimer pause];
     
     _motionHandler = [MotionHandler sharedWithProfile: nil];
+    _motionHandler.motionReferenceView = self.view;
     _motionHandler.gyroBiasX = _settings.gyroBiasX.doubleValue;
     _motionHandler.gyroBiasY = _settings.gyroBiasY.doubleValue;
     _motionHandler.gyroBiasZ = _settings.gyroBiasZ.doubleValue;
@@ -675,18 +1104,14 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     _motionHandler.controllerGyroBiasY = _settings.controllerGyroBiasY.doubleValue;
     _motionHandler.controllerGyroBiasZ = _settings.controllerGyroBiasZ.doubleValue;
 
-    TouchPadGestureHandler.enablePinch = _settings.enablePinch;
-    TouchPadGestureHandler.ctrlDownForPinch = _settings.ctrlDownForPinch;
-    TouchPadGestureHandler.scrollSensitivity = _settings.scrollSensitivity.floatValue;
-    TouchPadGestureHandler.pinchSensitivity = _settings.pinchSensitivity.floatValue;
-    TouchPadGestureHandler.displayLinkRate = _settings.framerate.intValue;
     
-    [self setMagnifierViewportInteractionEnabled:_oscProfile.touchMode == AbsoluteTouch && !_settings.passthroughGestures];
+    [self setMagnifierViewportInteractionEnabled:_oscProfile.touchMode == TouchModeAbsolute && !_settings.passthroughGestures];
     
     GenericUtils.globeAsEscape = _settings.globeAsEscape;
     
     if (@available(iOS 13.0, *)) {
         ControllerNavigator.localRadialMenuButton = (ControllerElement)_settings.localRadialMenuButton.intValue;
+        ControllerNavigator.enableStreamingControllerNavigation = _settings.enableStreamingControllerNavigation;
         ControllerNavigator.streamingRadialMenuButton = (ControllerElement)_settings.streamingRadialMenuButton.intValue;
         ControllerNavigator.streamingRadialMenuDelay = (NSTimeInterval)_settings.streamingRadialMenuDelay.floatValue;
     }
@@ -696,11 +1121,16 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+#if !TARGET_OS_TV
+    [self captureStreamOrientationIfNeeded];
+#endif
     // if(_settings.sendDummyEvent) [self startTimer];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [self dismissStreamWidgetTipsWithEndingSession:NO];
 }
 
 - (void)viewDidAppear:(BOOL)animated
@@ -708,27 +1138,14 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [super viewDidAppear:animated];
     _viewJustLoaded = false;
     _deviceWindow = self.view.window;
+#if !TARGET_OS_TV
+    [self captureStreamOrientationIfNeeded];
+    [self startStreamOnboardingIfNeeded];
+#endif
     previousOnScreenWidgetEnabled = [_streamView isOnScreenWidgetEnabled];
-    if (@available(iOS 13.0, *)) {
-        UIScreen *currentScreen = self.view.window.windowScene.screen;
-        if (UIScreen.screens.count > 1 && [self isAirPlayEnabled] && currentScreen == UIScreen.mainScreen) {
-            [SceneDelegate setExternalDisplayRenderView:self->_streamVideoRenderView];
-        }
-        else {
-            /*
-             _settings.externalDisplayMode.intValue:
-             0 - stage manager
-             1 - airplay
-             2 - disabled
-             */
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self->_streamView insertSubview:self->_streamVideoRenderView atIndex:0];
-            });
-        }
-    } else {
-        [self->_streamView insertSubview:self->_streamVideoRenderView atIndex:0];
-        // Fallback on earlier versions
-    }
+    
+    _externalDisplayRoutingActive = YES;
+    [self reloadAirPlayConfig];
 
     self->_streamView.originalFrame = self->_streamView.frame;
     
@@ -739,17 +1156,6 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     
     // check to see if external screen is connected/disconnected
 
-    [[NSNotificationCenter defaultCenter] addObserver: self
-                                             selector: @selector(extScreenDidConnect:)
-                                                 name: UIScreenDidConnectNotification
-                                               object: nil];
-
-    [[NSNotificationCenter defaultCenter] addObserver: self
-                                             selector: @selector(extScreenDidDisconnect:)
-                                                 name: UIScreenDidDisconnectNotification
-                                               object: nil];
-   
-#if !TARGET_OS_TV
     [[self revealViewController] setPrimaryViewController:self];
     
     [self restorePersistedStreamViewOffsetAndScaleWithProfile:_oscProfile];
@@ -776,11 +1182,45 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
                                                  name:@"SettingsOverlayButtonPressedNotification"
                                                object:nil];
 
+    if(ControllerUtil.primaryGCController
+       && _settings.framePacingMode.intValue != FramePacingModeInterpolation
+       && _settings.enableControllerNavigation){
+        NSString* radialMenuButton = [ControllerUtil stringFor:_settings.streamingRadialMenuButton.intValue];
+        NSString* navigationHintKey = @"Long press [%@] to activate controller menu";
+#if !TARGET_OS_TV
+        if (!_settings.enableStreamingControllerNavigation) {
+            navigationHintKey = @"[%@] no longer opens controller navigation";
+        }
+#endif
+        [self updateTransientHUDText:[LocalizationHelper localizedStringForKey:navigationHintKey, radialMenuButton]];
+        __weak StreamFrameViewController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf updateTransientHUDText:nil];
+        });
+    }
+    
+#if !TARGET_OS_TV
+
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(extScreenDidConnect:)
+                                                 name: UIScreenDidConnectNotification
+                                               object: nil];
+
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(extScreenDidDisconnect:)
+                                                 name: UIScreenDidDisconnectNotification
+                                               object: nil];
+    
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(keyboardWillShow:)
                                                  name:UIKeyboardWillShowNotification
                                                object:nil];
     
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardDidChangeFrame)
+                                                 name:UIKeyboardDidChangeFrameNotification
+                                               object:nil];
+
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleNonStandardKeyboard:)
                                                  name:UIKeyboardWillChangeFrameNotification
@@ -795,10 +1235,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
                                              selector:@selector(keyboardDidHide)
                                                  name:UIKeyboardDidHideNotification
                                                object:nil];
+#endif
 
     [safeTimer start];
-    
-    #endif
 }
 
 #if TARGET_OS_TV
@@ -814,6 +1253,17 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 #endif
 
 - (void)popKeyboardAndMouseStreamingTip {
+#if !TARGET_OS_TV
+    if (!PublicUtils.isRunningOnMacAsiPadApp) {
+        _pendingKeyboardMouseStreamingTip = YES;
+        [self startStreamOnboardingIfNeeded];
+        return;
+    }
+#endif
+    [self showKeyboardAndMouseStreamingTip];
+}
+
+- (void)showKeyboardAndMouseStreamingTip {
     [AlertControllerUtil showAlertIn:self
                                     title:[LocalizationHelper localizedStringForKey:@"Keyboard/Mouse Connected"]
                                   message:[LocalizationHelper localizedStringForKey:@"keyboard&MouseStreamingTip"]
@@ -822,7 +1272,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
                                 countdown:5
                                    action:^{}
                                completion:^{
-                    }];
+#if !TARGET_OS_TV
+        [self startStreamOnboardingIfNeeded];
+#endif
+    }];
 }
 
 - (void)popFirstStreamingTip {
@@ -845,6 +1298,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
                                    action:^{}
                                completion:^{
         if(!PublicUtils.isRunningOnMacAsiPadApp && GenericUtils.isHardwareKeyboardConnected) [self popKeyboardAndMouseStreamingTip];
+#if !TARGET_OS_TV
+        else [self startStreamOnboardingIfNeeded];
+#endif
     }];
     
     return;
@@ -867,6 +1323,12 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     _singleTouchDisabled = false;
     
     [super viewDidLoad];
+
+#if TARGET_OS_TV
+    self.controllerUserInteractionEnabled = NO;
+#else
+    self.controllerUserInteractionEnabled = NO;
+#endif
     
     [self.navigationController setNavigationBarHidden:YES animated:YES];
     
@@ -919,31 +1381,14 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     _streamVideoRenderView = (StreamView*)[[UIView alloc] initWithFrame:self.view.frame];
     _streamVideoRenderView.bounds = _streamView.bounds;
     _streamVideoRenderView.userInteractionEnabled = false;
+    [_streamView insertSubview:_streamVideoRenderView atIndex:0];
     
     //[_streamView setupStreamView:_controllerSupport interactionDelegate:self config:self.streamConfig];
     [self reConfigStreamViewRealtime]; // call this method again to make sure all gestures are configured & added to the superview(self.view), including the gestures added from inside the streamview.
     
-    if([self isFirstStreaming] || GenericUtils.isFirstStreamingOnMac) [self popFirstStreamingTip];
+    if([self needsFirstStreamingTip] || GenericUtils.isFirstStreamingOnMac) [self popFirstStreamingTip];
     
-#if TARGET_OS_TV
-    if (!_menuTapGestureRecognizer || !_menuDoubleTapGestureRecognizer || !_playPauseTapGestureRecognizer) {
-        _menuTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPauseButtonPressed:)];
-        _menuTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypeMenu)];
-        
-        _playPauseTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPlayPauseButtonPressed:)];
-        _playPauseTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypePlayPause)];
-        
-        _menuDoubleTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPauseButtonDoublePressed:)];
-        _menuDoubleTapGestureRecognizer.numberOfTapsRequired = 2;
-        [_menuTapGestureRecognizer requireGestureRecognizerToFail:_menuDoubleTapGestureRecognizer];
-        _menuDoubleTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypeMenu)];
-    }
-    
-    [self.view addGestureRecognizer:_menuTapGestureRecognizer];
-    [self.view addGestureRecognizer:_menuDoubleTapGestureRecognizer];
-    [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
-    
-#else
+#if !TARGET_OS_TV
     //[self configSwipeGestures]; // swipe & exit gesture configured here
     //[self configOscLayoutTool]; //_oscLayoutTapRecoginizer will be added or removed to the view here
 #endif
@@ -952,7 +1397,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [_tipLabel setUserInteractionEnabled:NO];
     
 #if TARGET_OS_TV
-    [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
+    // [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
 #else
     // [_tipLabel setText:[LocalizationHelper localizedStringForKey:@"Tip: Swipe from screen edge to a certiain distance (configured by Swipe & Exit settings) to disconnect from your PC"]];
 #endif
@@ -968,6 +1413,13 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
     [opQueue addOperation:_streamMan];
     
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(streamVirtualOffsetGeometryChanged:)
+                                                 name:PublicUtils.hingeStatusDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(streamVirtualOffsetGeometryChanged:)
+                                                 name:PublicUtils.windowGeometryDidChangeNotification object:nil];
+
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationWillResignActive:)
                                                  name:UIApplicationWillResignActiveNotification
@@ -1034,7 +1486,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     
     ControllerUtil.gamepadArrivalReported = false;
     
-    [OnScreenWidgetView disableFolderAnimationFor:2];
+    [OnScreenWidgetView disableFolderAnimationFor:3.5];
+    
+    PublicUtils.sessionStartTimestamp = CACurrentMediaTime();
 }
 
 - (void)keyboardWillShow:(NSNotification *)notification{
@@ -1045,7 +1499,14 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [_streamView keyboardWillHide];
 }
 
+- (void)keyboardDidChangeFrame{
+    [_streamView keyboardDidChangeFrame];
+}
+
 - (void)keyboardDidHide{
+    // Never reset the frame of a zoomed stream view: with a scale transform, setting bounds/frame shrinks its
+    // coordinate space, which leaves the view stuck in a corner and only part of the screen responding to touches.
+    if (!CGAffineTransformIsIdentity(_streamView.transform)) return;
     _streamView.bounds = _deviceWindow.bounds;
     _streamView.frame = _deviceWindow.frame;
 }
@@ -1055,38 +1516,200 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)handleWidgetLayoutGesture{
-    [self prepareGameProfileSelector];
     [self openWidgetLayoutTool];
 }
 
+#if !TARGET_OS_TV
+// Both actions can be released by one slide over overlapping widgets. Claim the
+// editor session before saving, clearing widgets or changing controller state.
+- (BOOL)beginWidgetToolPresentation {
+    NSAssert(NSThread.isMainThread, @"Widget tools must be presented on the main thread");
+    UIViewController *presented = self.presentedViewController;
+    BOOL toolboxIsClosing = presented == toolBoxViewController && presented.isBeingDismissed;
+    if (!_streamView || _streamView.widgetToolOpened || !self.view.window || self.isBeingDismissed ||
+        (presented && !toolboxIsClosing)) return NO;
+    _streamView.widgetToolOpened = YES;
+    return YES;
+}
+#endif
+
 - (void)openWidgetLayoutTool{
+#if TARGET_OS_TV
+    return;
+#else
+    if (![self beginWidgetToolPresentation]) return;
     [_streamView saveStreamingGameProfileChanges];
-    _streamView.widgetToolOpened = true;
     [self->_streamView disableOnScreenControls];
     [self->_streamView clearOnScreenWidgets]; // clear all onScreenKeyboardButtons before entering edit mode
+    // Create a fresh editor for every entry, including the on-screen widget action.
+    [self prepareGameProfileSelector];
     _layoutOnScreenControlsVC.quickSwitchEnabled = false;
     _layoutOnScreenControlsVC.toolbarStackView.hidden = false;
     _layoutOnScreenControlsVC.toolbarRootView.hidden = false;
     [self presentViewController:_layoutOnScreenControlsVC animated:YES completion:nil];
+#endif
 }
 
 - (void)openWidgetProfileTableWithPickProfile:(BOOL)pickProfile{
+    ProfileSelectorLoadingMode loadingMode = pickProfile ? ProfileSelectorLoadingModePickProfile : ProfileSelectorLoadingModeSelectProfileFromStreamView;
+#if TARGET_OS_TV
+    ProfileSelectorViewController *controller = [[ProfileSelectorViewController alloc] init];
+    controller.loadingMode = loadingMode;
+    controller.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:controller animated:YES completion:nil];
+#else
+    if (![self beginWidgetToolPresentation]) return;
     [_streamView saveStreamingGameProfileChanges];
-    _streamView.widgetToolOpened = true;
     [self->_streamView disableOnScreenControls];
     [self->_streamView clearOnScreenWidgets]; // clear all onScreenKeyboardButtons before entering edit mode
+    [self prepareGameProfileSelector];
     _layoutOnScreenControlsVC.quickSwitchEnabled = true;
     _layoutOnScreenControlsVC.toolbarStackView.hidden = true;
     _layoutOnScreenControlsVC.toolbarRootView.hidden = true;
-    ProfileSelectorLoadingMode loadingMode = pickProfile ? ProfileSelectorLoadingModePickProfile : ProfileSelectorLoadingModeSelectProfileFromStreamView;
     _layoutOnScreenControlsVC.profileSelectorLoadingMode = loadingMode;
-    [self presentViewController:_layoutOnScreenControlsVC animated:NO completion:^{
-        [self->_layoutOnScreenControlsVC presentProfileSelectorWith:loadingMode animated:false];
+    LayoutOnScreenControlsViewController *controller = _layoutOnScreenControlsVC;
+    [self presentViewController:controller animated:NO completion:^{
+        if (controller.presentingViewController) {
+            [controller presentProfileSelectorWith:loadingMode animated:false];
+        }
     }];
+#endif
+}
+
+#if !TARGET_OS_TV
+// Optional on-screen keyboard button (Others > Floating Keyboard Button), independent of custom on-screen widgets.
+- (void)updateFloatingKeyboardButton {
+    if (!_settings.floatingKeyboardButton) {
+        [_floatingKeyboardButton removeFromSuperview];
+        _floatingKeyboardButton = nil;
+        return;
+    }
+    if (!_floatingKeyboardButton) {
+        _floatingKeyboardButton = [[FloatingKeyboardButton alloc] init];
+        __weak StreamFrameViewController* weakSelf = self;
+        _floatingKeyboardButton.onTap = ^{
+            StreamFrameViewController* strongSelf = weakSelf;
+            if (strongSelf) [strongSelf->_streamView toggleSoftKeyboardFromButton];
+        };
+    }
+    [self.view addSubview:_floatingKeyboardButton];
+    [self.view bringSubviewToFront:_floatingKeyboardButton];
+    [_floatingKeyboardButton restorePosition];
+}
+
+#endif
+
+#pragma mark - Widget canvas
+
+- (UIView *)widgetCanvasView {
+    return _widgetCanvas;
+}
+
+- (UIView *)embeddedWidgetCanvasView {
+    return _embeddedWidgetCanvas;
+}
+
+- (void)removeEmbeddedWidgetCanvas {
+    [_embeddedWidgetCanvas removeFromSuperview];
+    _embeddedWidgetCanvas = nil;
+}
+
+- (UIView *)embeddedWidgetCanvasForProfile:(OSCProfile *)profile {
+    if (profile.layoutOrientation != OSCLayoutOrientationPortrait) {
+        [self removeEmbeddedWidgetCanvas];
+        return _widgetCanvas ?: self.view;
+    }
+    if (!_embeddedWidgetCanvas) {
+        _embeddedWidgetCanvas = [[WidgetCanvasView alloc] initWithFrame:CGRectZero];
+        _embeddedWidgetCanvas.isAccessibilityElement = NO;
+        [self.view addSubview:_embeddedWidgetCanvas];
+    }
+    _embeddedWidgetCanvas.layoutOrientation = OSCLayoutOrientationPortrait;
+    [_embeddedWidgetCanvas updateLayoutInBounds:self.view.bounds];
+    return _embeddedWidgetCanvas;
+}
+
+// UIKit can resize a viewport without accepting a transition animation. Reconcile
+// against the loaded slot as well as handling ordinary interface rotations.
+- (void)reconcileIndependentWidgetLayout {
+    if (_streamViewportTransitioning || OnScreenWidgetView.editMode || _independentLayoutReloadScheduled ||
+        ![_streamView needsWidgetLayoutReloadForViewportSize:self.view.bounds.size]) return;
+    [_streamView saveStreamingGameProfileChanges];
+    _independentLayoutSwitchPending = YES;
+    _widgetCanvas.hidden = YES;
+    _embeddedWidgetCanvas.hidden = YES;
+    _independentLayoutReloadScheduled = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_streamViewportTransitioning) {
+            self->_independentLayoutReloadScheduled = NO;
+            return;
+        }
+        if ([self->_streamView needsWidgetLayoutReloadForViewportSize:self.view.bounds.size]) {
+            [self reConfigStreamViewRealtimeAndReloadSettings:NO reloadOnscreenWidgets:YES];
+        } else {
+            self->_independentLayoutReloadScheduled = NO;
+            self->_independentLayoutSwitchPending = NO;
+            self->_widgetCanvas.hidden = NO;
+            self->_embeddedWidgetCanvas.hidden = NO;
+        }
+    });
+}
+
+- (UIView *)widgetCanvasForProfile:(OSCProfile *)profile {
+    _independentLayoutSwitchPending = NO;
+    _independentLayoutReloadScheduled = NO;
+    if (![OSCProfilesManager shouldUseWidgetCanvasForProfile:profile]) {
+        [_widgetCanvas removeFromSuperview];
+        _widgetCanvas = nil;
+        return self.view;
+    }
+    if (!_widgetCanvas) {
+        _widgetCanvas = [[WidgetCanvasView alloc] initWithFrame:CGRectZero];
+        _widgetCanvas.isAccessibilityElement = NO;
+        [self.view addSubview:_widgetCanvas];
+    }
+    OSCLayoutOrientation orientation = [OSCProfilesManager layoutOrientationForProfile:profile];
+    _widgetCanvas.layoutOrientation = orientation == OSCLayoutOrientationUnspecified
+        ? OSCLayoutOrientationLandscape : orientation;
+    // Embedded layouts also pass their Default base profile here. Never apply
+    // the portrait Default workaround to independently loaded custom profiles.
+    BOOL usesDefaultLayout = [profile.name isEqualToString:@"Default"];
+    _widgetCanvas.portraitAspectRatioOverride = usesDefaultLayout && PublicUtils.isIPhone && !PublicUtils.isFoldableRAMCached
+        ? 4.0 / 7.0 : 0;
+    [_widgetCanvas updateLayoutInBounds:self.view.bounds];
+    _widgetCanvas.hidden = NO;
+    return _widgetCanvas;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self reconcileIndependentWidgetLayout];
+    if (!_independentLayoutSwitchPending) {
+        [_widgetCanvas updateLayoutInBounds:self.view.bounds];
+        [_embeddedWidgetCanvas updateLayoutInBounds:self.view.bounds];
+    }
+    [self refreshVirtualStreamViewOffset];
+#if !TARGET_OS_TV
+    [self bringFloatingKeyboardButtonToFront];
+    [_floatingKeyboardButton restorePosition];
+#endif
+}
+
+#pragma mark - Streaming controls
+
+// On-screen widgets are added to self.view asynchronously; keep the keyboard button above them so it's always tappable.
+- (void)bringFloatingKeyboardButtonToFront {
+#if !TARGET_OS_TV
+    if (_floatingKeyboardButton.superview == self.view) [self.view bringSubviewToFront:_floatingKeyboardButton];
+#endif
 }
 
 - (void)bringUpSoftKeyboard{
     [self->_streamView readyToBringUpSoftKeyboardByToolbox];
+}
+
+- (void)remoteTextInputForTvOS {
+    [self->_streamView remoteTextInputForTvOS];
 }
 
 - (void)enterPip{
@@ -1134,7 +1757,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)setMagnifierViewportInteractionEnabled:(BOOL)enabled {
-    _magnifierViewportInteractionActive = enabled || (_oscProfile.touchMode == AbsoluteTouch && !_settings.passthroughGestures && !GenericUtils.pencilInStreaming);
+    _magnifierViewportInteractionActive = enabled || (_oscProfile.touchMode == TouchModeAbsolute && !_settings.passthroughGestures && !GenericUtils.pencilInStreaming);
     [self updateScrollViewInteractionState];
 }
 
@@ -1147,11 +1770,20 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     if(!profile){
         profile = [OSCProfilesManager sharedManager:CGRectZero].getSelectedProfile;
     }
+    NSUInteger viewportGeneration = _viewResizeGeneration;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (viewportGeneration != self->_viewResizeGeneration || ![self streamVirtualOffsetGeometryIsStable]) return;
         [self setMagnifierViewportInteractionEnabled:true];
         CGPoint streamViewOffset = CGPointMake(profile.normalizedStreamViewOffset.x*self.view.bounds.size.width, profile.normalizedStreamViewOffset.y*self.view.bounds.size.height);
+        if (CGPointEqualToPoint(profile.normalizedStreamViewOffset, CGPointZero) && fabs(profile.streamViewScale - 1.0f) < 0.001f) {
+            // no magnifier position saved: use the portrait stream position
+            self->_appliedRestingOffset = [self restingStreamViewOffset];
+            CGPoint origin = [self virtualStreamViewOffsetForScale:1.0f];
+            streamViewOffset = CGPointMake(self->_appliedRestingOffset.x - origin.x,
+                                          self->_appliedRestingOffset.y - origin.y);
+        }
         [self restoreMagnifierStreamViewWithOffset:streamViewOffset scale:profile.streamViewScale animated:YES];
-        [self setMagnifierViewportInteractionEnabled:profile.touchMode == AbsoluteTouch && !self->_settings.passthroughGestures];
+        [self setMagnifierViewportInteractionEnabled:profile.touchMode == TouchModeAbsolute && !self->_settings.passthroughGestures];
     });
 }
 
@@ -1167,32 +1799,45 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         return;
     }
 
-    if (!_scrollView || _streamView.superview != _scrollView) {
+    if (![self streamVirtualOffsetGeometryIsStable]) {
+        [self logStreamViewport:@"restore-skipped-unstable"];
         return;
     }
 
+    [self logStreamViewport:@"restore-before"];
+    [self refreshVirtualStreamViewOffset];
     CGFloat targetScale = MIN(MAX(scale, _scrollView.minimumZoomScale), _scrollView.maximumZoomScale);
-    [_scrollView setZoomScale:targetScale animated:animated];
-    [self updateMagnifierViewportMetrics];
-    CGPoint clampedOffset = [self clampedMagnifierContentOffset:offset];
-
+    CGPoint origin = [self virtualStreamViewOffsetForScale:targetScale];
+    CGPoint actualOffset = CGPointMake(origin.x + offset.x, origin.y + offset.y);
+    NSUInteger restoreGeneration = ++_magnifierRestoreGeneration;
+    void (^apply)(void) = ^{
+        // Zoom and offset must share one transaction. A separate UIKit zoom
+        // animation leaves contentSize stale while the target offset is clamped.
+        [self->_scrollView setZoomScale:targetScale animated:NO];
+        [self updateMagnifierViewportMetrics];
+        self->_scrollView.contentOffset = [self clampedMagnifierContentOffset:actualOffset];
+        [self logStreamViewport:@"restore-applied"];
+    };
     if (animated) {
-        [UIView animateWithDuration:0.1
-                         animations:^{
-                             self->_scrollView.contentOffset = clampedOffset;
-                         }
-                         completion:^(__unused BOOL finished) {
-                             [self syncMagnifierStateFromScrollView];
-                         }];
-    }
-    else {
-        _scrollView.contentOffset = clampedOffset;
+        [UIView animateWithDuration:0.1 delay:0
+                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:apply completion:^(__unused BOOL finished) {
+            if (restoreGeneration == self->_magnifierRestoreGeneration && !self->_streamViewportTransitioning) {
+                [self syncMagnifierStateFromScrollView];
+            }
+        }];
+    } else {
+        [UIView performWithoutAnimation:apply];
         [self syncMagnifierStateFromScrollView];
     }
 }
 
 - (void)resetMagnifierStreamViewWithAnimated:(BOOL)animated {
-    [self restoreMagnifierStreamViewWithOffset:CGPointZero scale:1.0f animated:animated];
+    if (![self streamVirtualOffsetGeometryIsStable]) return;
+    _appliedRestingOffset = [self restingStreamViewOffset];
+    CGPoint origin = [self virtualStreamViewOffsetForScale:1.0f];
+    CGPoint relative = CGPointMake(_appliedRestingOffset.x - origin.x, _appliedRestingOffset.y - origin.y);
+    [self restoreMagnifierStreamViewWithOffset:relative scale:1.0f animated:animated];
 }
 
 - (void)gameProfileSelectorClosed{
@@ -1204,7 +1849,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     // [self->_streamView reloadLegacyWidgets];
     [self reConfigStreamViewRealtimeAndReloadSettings:NO reloadOnscreenWidgets:_settings.onscreenControls.intValue == OnScreenControlsLevelCustom];
     // [self->_streamView reloadGameProfile:nil reloadWidgets:true]; //update keyboard buttons here
-    [OnScreenWidgetView disableFolderAnimationFor:2];
+    [OnScreenWidgetView disableFolderAnimationFor:2.5];
 }
 
 - (void)handleStreamAspectRatioChanged:(NSNotification *)notification {
@@ -1213,14 +1858,14 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         CGFloat aspectRatio = [aspectRatioNum doubleValue];
         Log(LOG_I, @"Updating StreamView aspect ratio to %.4f", aspectRatio);
         _streamView.streamAspectRatio = aspectRatio;
-        _streamView.pencilHandler.streamAspectRatio = aspectRatio;
+        [self applyRestingStreamViewOffsetIfAtRest];
     }
 }
 
 - (void)setUserInteractionEnabledForStreamView:(bool)enabled{
     _streamView.userInteractionEnabled = enabled;
-    for(UIView* view in self.view.subviews){
-        if([view isKindOfClass:[OnScreenWidgetView class]]) view.userInteractionEnabled = enabled;
+    for (OnScreenWidgetView *widget in OnScreenWidgetView.mapping.allValues) {
+        if ([widget isDescendantOfView:self.view]) widget.userInteractionEnabled = enabled;
     }
 }
 
@@ -1230,6 +1875,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView == _scrollView) {
+#if !TARGET_OS_TV
+        [RelativeTouchGestureHandler scrollViewDidScroll:scrollView];
+#endif
         [self syncMagnifierStateFromScrollView];
     }
 }
@@ -1244,11 +1892,30 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 - (void)willMoveToParentViewController:(UIViewController *)parent {
     // Only cleanup when we're being destroyed
     if (parent == nil) {
+        [self dismissStreamWidgetTipsWithEndingSession:YES];
+#if !TARGET_OS_TV
+        _streamConnected = NO;
+        _pendingKeyboardMouseConnectionTip = NO;
+        _pendingKeyboardMouseStreamingTip = NO;
+        _onboardingWidgetProfileReloadPending = NO;
+        [_streamOnboarding dismiss];
+        _streamOnboarding = nil;
+        [self endStreamOrientationLock];
+#endif
+        [_motionHandler stopMotionUpdateWithInterruptNoneGyroInput:YES];
+        [_motionHandler stopAccelUpdate];
+        _motionHandler.motionReferenceView = nil;
+        _externalDisplayRoutingActive = NO;
+        [self reloadAirPlayConfig];
         [_streamView cleanUp];
         _streamView = nil;
         [_controllerSupport cleanup];
 
         [UIApplication sharedApplication].idleTimerDisabled = NO;
+#if TARGET_OS_TV
+        _tvMicStopped = YES;
+        [micHandler clean];
+#endif
         [_streamMan stopStream];
         if (_inactivityTimer != nil) {
             [_inactivityTimer invalidate];
@@ -1378,12 +2045,36 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)updateTransientHUDText:(NSString*)text {
+    [self updateTransientHUDText:text position:TransientHUDPositionTopLeft];
+}
+
+- (void)updateTransientHUDText:(NSString*)text position:(TransientHUDPosition)position duration:(NSTimeInterval)duration {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self updateTransientHUDText:text];
+            [self updateTransientHUDText:text position:position duration:duration];
         });
         return;
     }
+    [self updateTransientHUDText:text position:position];
+    NSUInteger generation = _transientHUDGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf && strongSelf->_transientHUDGeneration == generation) {
+            [strongSelf updateTransientHUDText:nil];
+        }
+    });
+}
+
+- (void)updateTransientHUDText:(NSString*)text position:(TransientHUDPosition)position {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self updateTransientHUDText:text position:position];
+        });
+        return;
+    }
+
+    _transientHUDGeneration++;
 
     if (text == nil) {
         _transientHUDView.hidden = YES;
@@ -1398,7 +2089,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         _transientHUDView.textAlignment = NSTextAlignmentLeft;
         _transientHUDView.textColor = [UIColor.whiteColor colorWithAlphaComponent:0.7];
         _transientHUDView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.5];
-        _transientHUDView.font = [UIFont systemFontOfSize:PublicUtils.isIPhone ? 18 : 22
+        _transientHUDView.font = [UIFont systemFontOfSize: PublicUtils.isIPhone ? 18 : (PublicUtils.isTVOS ? 32 : 22)
                                                   weight:UIFontWeightSemibold];
         _transientHUDView.layer.cornerRadius = 8;
         _transientHUDView.layer.masksToBounds = YES;
@@ -1407,11 +2098,28 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         [self.view addSubview:_transientHUDView];
         UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
         [NSLayoutConstraint activateConstraints:@[
-            [_transientHUDView.leadingAnchor constraintEqualToAnchor:safeArea.leadingAnchor constant:35],
-            [_transientHUDView.topAnchor constraintEqualToAnchor:safeArea.topAnchor constant:12],
             [_transientHUDView.widthAnchor constraintLessThanOrEqualToAnchor:safeArea.widthAnchor multiplier:0.8]
         ]];
     }
+
+    _transientHUDView.numberOfLines = 0;
+    _transientHUDView.adjustsFontSizeToFitWidth = NO;
+    [NSLayoutConstraint deactivateConstraints:_transientHUDPositionConstraints ?: @[]];
+    if (position == TransientHUDPositionCenter) {
+        _transientHUDPositionConstraints = @[
+            [_transientHUDView.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+            [_transientHUDView.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor]
+        ];
+        _transientHUDView.textAlignment = NSTextAlignmentCenter;
+    } else {
+        UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
+        _transientHUDPositionConstraints = @[
+            [_transientHUDView.leadingAnchor constraintEqualToAnchor:safeArea.leadingAnchor constant:35],
+            [_transientHUDView.topAnchor constraintEqualToAnchor:safeArea.topAnchor constant:12]
+        ];
+        _transientHUDView.textAlignment = NSTextAlignmentLeft;
+    }
+    [NSLayoutConstraint activateConstraints:_transientHUDPositionConstraints];
 
     _transientHUDView.text = text;
     _transientHUDView.hidden = NO;
@@ -1419,6 +2127,15 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)returnToMainFrame {
+#if !TARGET_OS_TV
+    _streamConnected = NO;
+    _pendingKeyboardMouseConnectionTip = NO;
+    _pendingKeyboardMouseStreamingTip = NO;
+    _onboardingWidgetProfileReloadPending = NO;
+    [_streamOnboarding dismiss];
+    _streamOnboarding = nil;
+    [self endStreamOrientationLock];
+#endif
     if (@available(iOS 13.0, *)) {
         // [ControllerNavigator setUINavigationDelegate:[_mainFrameViewcontroller isInAppView] ? _mainFrameViewcontroller : _mainFrameViewcontroller.hostCollectionVC];
         [ControllerNavigator restorePreviousUINavigationDelegateWithIfCurrentDelegateIs:self];
@@ -1426,28 +2143,21 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
             if(ControllerNavigator.radialMenuView) [ControllerNavigator updateRadialMenu];
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [ControllerNavigator restoreUINavigationHighlight];
-            // ControllerNavigator.radialMenuButtonPressed = false;
             if(ControllerNavigator.streamingRadialMenuButton == ControllerElementSpecial)  [GamepadNavigationIllustrationHud updateHudWithForceDisplay:true];
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [ControllerNavigator restoreUINavigationHighlight];
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [ControllerNavigator restoreUINavigationHighlight];
         });
     }
     
     [_streamView saveStreamingGameProfileChanges];
     [_streamView clearOnScreenWidgets];
     if(micHandler) [micHandler clean];
+#if !TARGET_OS_TV
     PencilHandler.shared = nil;
+#endif
     
     // Reset display mode back to default
     [self updatePreferredDisplayMode:NO];
-    if (@available(iOS 13.0, *)) {
-        [SceneDelegate clearExternalDisplayRenderView];
-    }
+    _externalDisplayRoutingActive = NO;
+    [self reloadAirPlayConfig];
     
     if (_settings.enablePIP) {
         [self cleanupPiPController];
@@ -1460,7 +2170,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     
     _extWindow = nil;
     
-    if(_streamConfig.redirectMic) [micHandler stopTappingWithStopEngine:true];
+    [micHandler stopTappingWithStopEngine:true];
     
     self.mainFrameViewcontroller.settingsExpandedInStreamView = false; // reset this flag to false
         
@@ -1469,41 +2179,12 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 // External Screen connected
 - (void)extScreenDidConnect:(NSNotification *)notification {
-    Log(LOG_I, @"External Screen Connected");
-    if ([self isAirPlayEnabled] && [notification.object isKindOfClass:[UIScreen class]]) {
-        // UIScreen *extScreen = (UIScreen *)notification.object;
-        if (_streamVideoRenderView) {
-             // Remove from current superview before passing it
-             [_streamVideoRenderView removeFromSuperview];
-             if (@available(iOS 13.0, *)) {
-                 [SceneDelegate setExternalDisplayRenderView:_streamVideoRenderView];
-             }
-             NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
-             [nc postNotificationName:@"ScreenChanged" object:self];
-        } else {
-             Log(LOG_W, @"_streamVideoRenderView is nil when external screen connected.");
-        }
-    }
+    [self reloadAirPlayConfig];
 }
 
 // External Screen disconnected
 - (void)extScreenDidDisconnect:(NSNotification *)notification {
-    Log(LOG_I, @"External Screen Disconnected");
-    if(UIScreen.screens.count < 2) {
-        if (@available(iOS 13.0, *)) {
-            [SceneDelegate clearExternalDisplayRenderView];
-        }
-        // Add the render view back to the local StreamView if AirPlay was active
-        if ([self isAirPlayEnabled]) {
-            if (_streamVideoRenderView && _streamView) {
-                [_streamView insertSubview:_streamVideoRenderView atIndex:0];
-                [self handleViewResize]; // Adjust frames as needed
-                [self reConfigStreamViewRealtimeAndReloadSettings:YES reloadOnscreenWidgets:YES];
-            }
-        }
-        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
-        [nc postNotificationName:@"ScreenChanged" object:self]; // Your existing notification
-    }
+    [self reloadAirPlayConfig];
 }
 
 - (bool)shallDisableGyroHotSwitch{
@@ -1511,8 +2192,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (BOOL) isAirPlaying{
-    if (_settings.externalDisplayMode.intValue == 1 && _streamVideoRenderView) {
-        return _streamVideoRenderView.hidden;
+    if (@available(iOS 13.0, *)) {
+        UIView *renderView = self.metalViewController ? self.metalViewController.view : _streamVideoRenderView;
+        return [SceneDelegate isExternalDisplayRenderView:renderView];
     }
     return NO;
 }
@@ -1522,31 +2204,45 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void) reloadAirPlayConfig{
-    if (UIScreen.screens.count == 1){return;}
-    if (![self isAirPlaying] && [self isAirPlayEnabled]){
-        if (@available(iOS 13.0, *)) {
-            [SceneDelegate setExternalDisplayRenderView:_streamVideoRenderView];
-        }
-    }else if ([self isAirPlaying] && ![self isAirPlayEnabled]){
-        if (@available(iOS 13.0, *)) {
-            [SceneDelegate clearExternalDisplayRenderView];
+    NSAssert(NSThread.isMainThread, @"External display routing must run on the main thread");
+#if !TARGET_OS_TV
+    if (@available(iOS 13.0, *)) {
+        UIView *renderView = self.metalViewController ? self.metalViewController.view : _streamVideoRenderView;
+        BOOL shouldRoute = _externalDisplayRoutingActive && [self isAirPlayEnabled] &&
+            renderView && [self.view.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication];
+        if (shouldRoute) {
+            UIView *localContainer = self.metalViewController ? self.view : _streamView;
+            [SceneDelegate setExternalDisplayRenderView:renderView localContainer:localContainer];
+        } else {
+            [SceneDelegate clearExternalDisplayRenderView:renderView];
         }
     }
+#endif
 }
 
 - (void) handleViewResize{
     viewIsBeingResized = true;
-    
-    _streamView.bounds = _deviceWindow.bounds;
-    _streamView.frame = _deviceWindow.frame;
+
+    // Resolve geometry in the content parent's coordinate space after transition.
+    // A zoomed view's frame cannot be used to establish its unscaled size.
+    [_scrollView setZoomScale:1.0f animated:NO];
+    _scrollView.frame = self.view.bounds;
+    CGSize viewportSize = self.view.bounds.size;
+    if (_streamView.superview == _scrollView && _scrollView) {
+        viewportSize = _scrollView.bounds.size;
+    }
+    CGRect contentBounds = CGRectMake(0, 0, viewportSize.width, viewportSize.height);
+    _streamView.bounds = contentBounds;
+    _streamView.center = CGPointMake(viewportSize.width / 2, viewportSize.height / 2);
+    _scrollView.contentSize = viewportSize;
     
     if(![self isAirPlaying]){
-        _streamVideoRenderView.bounds = _deviceWindow.bounds;
-        _streamVideoRenderView.frame = _deviceWindow.frame;
+        _streamVideoRenderView.bounds = contentBounds;
+        _streamVideoRenderView.frame = _streamView.bounds;
 
         // Handle resize for meetal renderer
         if ([_settings.renderingBackend intValue] == RENDER_METAL && self.metalViewController) {
-            self.metalViewController.view.frame = _deviceWindow.bounds;
+            self.metalViewController.view.frame = self.view.bounds;
             [self.metalViewController.view setNeedsLayout];
             [self.metalViewController.view layoutIfNeeded];
             Log(LOG_I, @"Updated Metal view bounds after resize");
@@ -1564,6 +2260,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     //[self.pipController startPictureInPicture];
     //sleep(1);
     if(_settings.framePacingMode.intValue == FramePacingModeQueue) appDidEnterBackgroundWithoutPip = true;
+    PublicUtils.appDidEnterBackground = true;
     
     NSLog(@"applicationWillResignActive %f", CACurrentMediaTime());
     [_streamView saveStreamingGameProfileChanges];
@@ -1581,6 +2278,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
+    [Connection resetSysAudioPlaybackCooldown];
+    appDidEnterBackgroundWithoutPip = false;
+    PublicUtils.appDidEnterBackground = false;
+    
     if(!PublicUtils.isIPhone){
         for(OnScreenWidgetView* widget in OnScreenWidgetView.mapping.allValues){
             if(widget.parentSequence != -1 && !widget.autoDockEnabled) continue;
@@ -1598,11 +2299,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         }
     }
     
-    appDidEnterBackgroundWithoutPip = false;
     [_streamMan setNeedRequeuing:true];
     // dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC));
     // dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [Connection resetSysAudioPlayback];
+        // [Connection resetSysAudioPlayback];
     // });
     
     // Stop the background timer, since we're foregrounded again
@@ -1630,11 +2330,19 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     
     [self->_streamMan.videoRenderer resetFramePacing];
     _isRestoringFromPiP = NO;
+#if !TARGET_OS_TV
+    if (_streamConnected) [self checkConnectedKeyboardMouseTip];
+    if (_streamOnboarding == nil) [self startStreamOnboardingIfNeeded];
+#endif
 }
 
 // This fires when the home button is pressed
 - (void)applicationDidEnterBackground:(UIApplication *)application {
-    NSLog(@"did enter background, %d, %@, %d", _settings.enablePIP, self.pipController, self.pipController.isPictureInPictureActive);
+    [Connection resetSysAudioPlaybackCooldown];
+    // NSLog(@"did enter background, %d, %@, %d", _settings.enablePIP, self.pipController, self.pipController.isPictureInPictureActive);
+    
+    PublicUtils.appDidEnterBackground = true;
+    
     if (_settings.enablePIP && self.pipController && self.pipController.isPictureInPictureActive) {
         //Log(LOG_I, @"PIP is active, not terminating stream");
         appDidEnterBackgroundWithoutPip = false;
@@ -1677,6 +2385,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)edgeSwiped{
+#if !TARGET_OS_TV
+    if (_streamOnboarding.superview && !_streamOnboarding.awaitingSettings) return;
+    [_streamOnboarding settingsGestureRecognized];
+#endif
     /*
     if([self->_mainFrameViewcontroller isIPhonePortrait]){ // disable backmenu for iphone portrait mode;
         [self returnToMainFrame]; //directly quit the session
@@ -1692,11 +2404,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void)disconnectAndQuitApp{
     [self returnToMainFrame];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        sleep(1.5);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self.mainFrameViewcontroller quitLaunchedApp];
-        });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self.mainFrameViewcontroller quitLaunchedApp];
     });
 }
 
@@ -1722,6 +2432,13 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         // [self->_streamView showOnScreenControls];
         
         [self->_controllerSupport connectionEstablished];
+#if !TARGET_OS_TV
+        [FoundationClipboardUI attachToStreamViewController:self];
+        self->_streamConnected = YES;
+        // Devices connected before the observers were installed emit no new connection event.
+        [self checkConnectedKeyboardMouseTip];
+        [self startStreamOnboardingIfNeeded];
+#endif
         
         if (self->_settings.statsOverlayEnabled) {
             self->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
@@ -1734,10 +2451,32 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)connectionTerminated:(int)errorCode {
+#if !TARGET_OS_TV
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self dismissStreamWidgetTipsWithEndingSession:YES];
+        self->_streamConnected = NO;
+        self->_pendingKeyboardMouseConnectionTip = NO;
+        self->_pendingKeyboardMouseStreamingTip = NO;
+        self->_onboardingWidgetProfileReloadPending = NO;
+        [self->_streamOnboarding dismiss];
+        self->_streamOnboarding = nil;
+        [self endStreamOrientationLock];
+    });
+#endif
+#if TARGET_OS_TV
+    void (^stopMic)(void) = ^{
+        self->_tvMicStopped = YES;
+        [self->micHandler clean];
+    };
+    if ([NSThread isMainThread]) stopMic();
+    else dispatch_sync(dispatch_get_main_queue(), stopMic);
+#endif
+
     Log(LOG_I, @"Connection terminated: %d", errorCode);
     
     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
-    unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+    unsigned int portTestResults = (self.streamConfig.usesUSBStreamTunnel || self.streamConfig.easyTierEndpoint.length) ? ML_TEST_RESULT_INCONCLUSIVE
+        : LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
     
     dispatch_async(dispatch_get_main_queue(), ^{
         // Allow the display to go to sleep now
@@ -1831,51 +2570,103 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     });
 }
 
+// Called on the main queue after the microphone channel's startup delay.
+- (void)initializeMicrophoneForStream {
+#if TARGET_OS_TV
+    // Pairing UI and input discovery require the main thread. Ignore a cancelled stream.
+    if (_tvMicStopped) return;
+#endif
+    if (!self.view.window || micHandler) return;
+    BOOL useBuiltinMic = _settings.useBuiltinMic;
+
+    if (!_streamConfig.redirectMic) {
+        [self scheduleMicInitializationWithUseBuiltinMic:useBuiltinMic
+                                          deferCapture:YES
+                               voiceProcessingProvider:^BOOL{ return NO; }];
+        return;
+    }
+
+    if (useBuiltinMic || PublicUtils.isTVOS) {
+        [self scheduleMicInitializationWithUseBuiltinMic:true
+                                          deferCapture:NO
+                               voiceProcessingProvider:^BOOL{ return !GenericUtils.hasExternalAudioOutput; }];
+        return;
+    }
+
+    __weak StreamFrameViewController *weakSelf = self;
+    [GenericUtils handleExternalAudioSelectionIn:self completion:^(BOOL voiceProcessing) {
+        StreamFrameViewController *self = weakSelf;
+        if (!self || !self->_streamConfig.redirectMic || !self.view.window || self->micHandler) return;
+        [self scheduleMicInitializationWithUseBuiltinMic:useBuiltinMic
+                                          deferCapture:NO
+                               voiceProcessingProvider:^BOOL{ return voiceProcessing; }];
+    }];
+}
+
+// Evaluate automatic voice processing on the same background queue as before.
+- (void)scheduleMicInitializationWithUseBuiltinMic:(BOOL)useBuiltinMic
+                                    deferCapture:(BOOL)deferCapture
+                         voiceProcessingProvider:(BOOL (^)(void))voiceProcessingProvider {
+    _micStreamInitialized = true;
+    __weak StreamFrameViewController *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        StreamFrameViewController *self = weakSelf;
+        if (!self) return;
+        BOOL voiceProcessing = voiceProcessingProvider();
+        self->micHandler = deferCapture
+            ? [[MicHandler alloc] initWithUseBuiltinMic:useBuiltinMic voiceProcessing:voiceProcessing deferCapture:YES]
+            : [[MicHandler alloc] initWithUseBuiltinMic:useBuiltinMic voiceProcessing:voiceProcessing];
+        // Dormant initialization originally applies mic volume before preparing UI.
+        if (deferCapture) [MicHandler setVolume:self->_settings.micVolume.floatValue];
+#if !TARGET_OS_TV
+        MicHandler *handler = self->micHandler;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->micHandler == handler) [handler prepareSystemVolumeRestoreInView:self.view];
+        });
+#endif
+        if (!deferCapture) {
+            [MicHandler setVolume:self->_settings.micVolume.floatValue];
+            [self->micHandler startTapping];
+        }
+    });
+}
+
 - (void) stageComplete:(const char*)stageName {
     _micStreamInitialized = false;
-    if(strcmp(stageName, "mic stream establishment")==0){
-        if(self->_streamConfig.redirectMic){
-            dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC));
-            dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                self->_micStreamInitialized = true;
-                self->micHandler = [[MicHandler alloc] initWithUseBuiltinMic:self->_settings.useBuiltinMic];
-                [MicHandler setVolume:self->_settings.micVolume.floatValue];
-                [self->micHandler startTapping];
-            });
-        }
+    if (strcmp(stageName, "mic stream establishment") == 0) {
+        dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)((_streamConfig.redirectMic ? 5 : 0.05) * NSEC_PER_SEC));
+        dispatch_after(delay, dispatch_get_main_queue(), ^{
+            [self initializeMicrophoneForStream];
+        });
     }
-    
-    if(strcmp(stageName, "mic stream unsupported or unintialized")==0){
+
+    if (strcmp(stageName, "mic stream unsupported or unintialized") == 0) {
         _micStreamInitialized = false;
+#if TARGET_OS_TV
+        NSLog(@"[TVMic] host microphone channel unavailable");
+#endif
     }
-    
-    /*
-    if(strcmp(stageName, "video stream establishment")==0){
-        NSLog(@"sendAutoReleaseComboCommandWithCmdStrings %f", CACurrentMediaTime());
-        if(!_settings.enableHdr
-           && _settings.sdrPerformanceWorkaround
-           && [Utils hdrSupported]
-           ){
-            dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC));
-            dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                if(LiGetCurrentHostDisplayHdrMode()){
-                    NSArray* hdrCommand = [CommandManager.shared extractAutoReleaseButtonStringsFrom:@"WIN+ALT+B"];
-                    [CommandManager.shared sendAutoReleaseComboCommandWithCmdStrings:hdrCommand delay:0.15 index:0 pressOnly:false releaseOnly:false];
-                    dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC));
-                    dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                        [self->_streamMan setNeedRequeuing:true];
-                    });
-                }
-            });
-        }
-    }
-    */
 }
 
 - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags {
+#if !TARGET_OS_TV
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self endStreamOrientationLock];
+    });
+#endif
+#if TARGET_OS_TV
+    void (^stopMic)(void) = ^{
+        self->_tvMicStopped = YES;
+        [self->micHandler clean];
+    };
+    if ([NSThread isMainThread]) stopMic();
+    else dispatch_sync(dispatch_get_main_queue(), stopMic);
+#endif
+
     Log(LOG_I, @"Stage %s failed: %d", stageName, errorCode);
     
-    unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
+    unsigned int portTestResults = (self.streamConfig.usesUSBStreamTunnel || self.streamConfig.easyTierEndpoint.length) ? ML_TEST_RESULT_INCONCLUSIVE
+        : LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         // Allow the display to go to sleep now
@@ -1908,6 +2699,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     Log(LOG_I, @"Launch failed: %@", message);
     
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        [self endStreamOrientationLock];
+#endif
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
@@ -2053,10 +2847,23 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 }
 
 - (void)keyboardConnected {
-    [GenericUtils handleKeyboardOrMouseConnectionTipIn:self];
+    [self enqueueKeyboardMouseConnectionTip];
 }
 
 - (void)mouseConnected {
+    [self enqueueKeyboardMouseConnectionTip];
+}
+
+- (void)enqueueKeyboardMouseConnectionTip {
+#if !TARGET_OS_TV
+    if (!PublicUtils.isRunningOnMacAsiPadApp) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_pendingKeyboardMouseConnectionTip = YES;
+            [self startStreamOnboardingIfNeeded];
+        });
+        return;
+    }
+#endif
     [GenericUtils handleKeyboardOrMouseConnectionTipIn:self];
 }
 
@@ -2111,10 +2918,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 - (void)toggleMouseCapture{
     DataManager* dataMan = [[DataManager alloc] init];
     Settings *currentSettings = [dataMan retrieveSettings];
-    if(currentSettings.localMousePointerMode.intValue == 0){
-        currentSettings.localMousePointerMode = @1;
+    if(currentSettings.localMousePointerMode.intValue == MousePointerModeCaptured){
+        currentSettings.localMousePointerMode = @(MousePointerModeHidden);
     }else{
-        currentSettings.localMousePointerMode = @0;
+        currentSettings.localMousePointerMode = @(MousePointerModeCaptured);
     }
     
     
@@ -2126,10 +2933,10 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     DataManager* dataMan = [[DataManager alloc] init];
     Settings *currentSettings = [dataMan retrieveSettings];
     
-    if(currentSettings.localMousePointerMode.intValue == 2){
-        currentSettings.localMousePointerMode = @1;
+    if(currentSettings.localMousePointerMode.intValue == MousePointerModeVisible){
+        currentSettings.localMousePointerMode = @(MousePointerModeHidden);
     }else{
-        currentSettings.localMousePointerMode = @2;
+        currentSettings.localMousePointerMode = @(MousePointerModeVisible);
     }
     
     [dataMan saveData];
@@ -2183,6 +2990,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [_motionHandler stopAccelUpdate];
 }
 
+#if !TARGET_OS_TV
 - (void)enablePencilHover{
     [_streamView enablePencilHover];
 }
@@ -2209,6 +3017,15 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void)handleTouchDisableButtonUp {
     [_streamView toggleTouchDisabled:self.touchDisabled];
+    AlertControllerUtil.autoCompletion = true;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateTransientHUDText:[LocalizationHelper localizedStringForKey:self.touchDisabled ? @"Touch input disabled" : @"Touch input enabled"]
+                          position:TransientHUDPositionCenter];
+        __weak StreamFrameViewController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf updateTransientHUDText:nil];
+        });
+    });
 }
 
 - (void)presentPressureCurveVC{
@@ -2229,6 +3046,8 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
                                    completion:^{}];
     }
 }
+#endif
+
 
 #if !TARGET_OS_TV
 // Require a confirmation when streaming to activate a system gesture
@@ -2257,79 +3076,148 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     return YES;
 }
 
+- (void)refreshStreamOrientationPolicyForWindow:(UIWindow *)window {
+    if (@available(iOS 16.0, *)) {
+        NSArray<UIWindow *> *windows = window.windowScene.windows;
+        if (!windows && window) windows = @[window];
+        for (UIWindow *sceneWindow in windows) {
+            for (UIViewController *controller = sceneWindow.rootViewController;
+                 controller != nil; controller = controller.presentedViewController) {
+                [controller setNeedsUpdateOfSupportedInterfaceOrientations];
+            }
+        }
+    }
+}
+
+- (void)captureStreamOrientationIfNeeded {
+    if (!PublicUtils.isIPhone || _streamOrientationLockEnded || _streamOrientationMask != 0) return;
+
+    UIWindow *window = self.viewIfLoaded.window ?: self.navigationController.viewIfLoaded.window;
+    if (!window) return;
+
+    _streamOrientationMask = [PublicUtils getCurrentOrientationForWindow:window];
+    [self refreshStreamOrientationPolicyForWindow:window];
+}
+
+- (void)endStreamOrientationLock {
+    _streamOrientationLockEnded = YES;
+    if (_streamOrientationMask == 0) return;
+
+    _streamOrientationMask = 0;
+    [self refreshStreamOrientationPolicy];
+}
+
+- (void)refreshStreamOrientationPolicy {
+    [self refreshStreamOrientationPolicyForWindow:_deviceWindow ?: self.viewIfLoaded.window ?: self.navigationController.viewIfLoaded.window];
+}
+
 - (BOOL)prefersPointerLocked {
     // Pointer lock breaks the UIKit mouse APIs, which is a problem because
     // GCMouse is horribly broken on iOS 14.0 for certain mice. Only lock
     // the cursor if there is a GCMouse present.
-    return ([GCMouse mice].count > 0) && [_settings localMousePointerMode].intValue == 0;
+    return ([GCMouse mice].count > 0) && [_settings localMousePointerMode].intValue == MousePointerModeCaptured && !PencilHandler.isDrawing;
 }
+
 #endif
 
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    BOOL switchWidgetLayout = _independentLayoutSwitchPending || [_streamView needsWidgetLayoutReloadForViewportSize:size];
+    if (switchWidgetLayout) {
+        // Persist the active slot against the OLD viewport before replacing it.
+        [_streamView saveStreamingGameProfileChanges];
+        _independentLayoutSwitchPending = YES;
+        _widgetCanvas.hidden = YES;
+        _embeddedWidgetCanvas.hidden = YES;
+    }
+    [self logStreamViewport:@"rotation-begin"];
+    NSUInteger resizeGeneration = ++_viewResizeGeneration;
+    _streamViewportTransitioning = YES;
+    ++_magnifierRestoreGeneration;
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-    
-    [self resetMagnifierStreamViewWithAnimated:false];
-    
-    // handle view size change for on-screen widgets
-    CGSize oldSize = self.view.bounds.size;
-    CGFloat scaleX = size.width  / oldSize.width;
-    CGFloat scaleY = size.height / oldSize.height;
-    for(OnScreenWidgetView* widget in OnScreenWidgetView.mapping.allValues){
-        CGPoint oldCenter = widget.center;
-        CGPoint oldStoredCenter = widget.storedCenter;
-        
-        if(widget.autoDockEnabled){
-            widget.autoDockIdleDuration = fmax(widget.autoDockIdleDuration, 2.0);
-            [widget autoDockStopCountdown];
-        }
-        dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC));
-        dispatch_after(delayTime, dispatch_get_main_queue(), ^{
-            if(widget.autoDockEnabled){
-                OnScreenWidgetView.autoDockRestoreInitByViewResize = true;
-                [widget restoreFromAutoDockWithAnimated:true];
-            }
+    [_scrollView.layer removeAllAnimations];
+    // Keep the video container's current size during UIKit's rotation animation.
+    // Its final geometry is applied below, without interpolating the video frame.
+    _scrollView.autoresizingMask = UIViewAutoresizingNone;
+    [UIView performWithoutAnimation:^{
+        // Use only the last settled coordinate system until rotation completes.
+        [self->_scrollView setZoomScale:1.0f animated:NO];
+        self->_scrollView.contentOffset = self->_appliedRestingOffset;
+        [self syncMagnifierStateFromScrollView];
+    }];
+    void (^finishViewportTransition)(id<UIViewControllerTransitionCoordinatorContext>) = ^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        if (resizeGeneration != self->_viewResizeGeneration) return;
+        // Use the final viewport, including the restored viewport on cancellation.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (resizeGeneration != self->_viewResizeGeneration) return;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [UIView performWithoutAnimation:^{
+                [self.view layoutIfNeeded];
+                [self handleViewResize];
+                // Reconfiguration restores the container's flexible autoresizing mask.
+                if (switchWidgetLayout) self->_independentLayoutReloadScheduled = YES;
+                [self reConfigStreamViewRealtimeAndReloadSettings:YES reloadOnscreenWidgets:switchWidgetLayout];
+                [self updateMagnifierViewportMetrics];
+                self->_streamViewportTransitioning = NO;
+                // Both view and video now have final dimensions. Establish the
+                // new virtual zero before reset so it is added exactly once.
+                self->_appliedVirtualStreamOffset = [self virtualStreamViewOffsetForScale:1.0f];
+                [self resetMagnifierStreamViewWithAnimated:NO];
+                [self logStreamViewport:@"rotation-settled"];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (resizeGeneration == self->_viewResizeGeneration) [self logStreamViewport:@"rotation-after-250ms"];
+                });
+            }];
+            [CATransaction commit];
         });
-        
-        [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
-            widget.center = CGPointMake(oldCenter.x * scaleX,oldCenter.y * scaleY);
-            widget.storedCenter = CGPointMake(oldStoredCenter.x * scaleX,oldStoredCenter.y * scaleY);
-        } completion:nil];
+    };
+    BOOL registeredViewportTransition = [coordinator animateAlongsideTransition:nil completion:finishViewportTransition];
+    if (!registeredViewportTransition) {
+        dispatch_async(dispatch_get_main_queue(), ^{ finishViewportTransition(nil); });
+    }
+    
+    if (switchWidgetLayout) {
+        // The new direction loads its own full sequence after geometry settles.
+    } else if (_widgetCanvas) {
+        [_widgetCanvas transitionToHostSize:size coordinator:coordinator];
+        [_embeddedWidgetCanvas transitionToHostSize:size coordinator:coordinator];
+    } else {
+        [OnScreenWidgetView transitionWidgetsInView:self.view toSize:size coordinator:coordinator];
     }
 
-    
     dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC));
     dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         [self->_streamMan setNeedRequeuing:true];
     });
 
-    /*
-    if (_isRestoringFromPiP) {
-        Log(LOG_I, @"View size changed during PiP restore, skipping redundant reconfiguration.");
-        return;
-    } */
-
-    // Log(LOG_I, @"View size changed, terminating stream");
-
-    double delayInSeconds = 0.2;
-    if (_delayedRemoveExtScreen) {
-        dispatch_block_cancel(_delayedRemoveExtScreen);
-    }
-        
-    dispatch_block_t block = dispatch_block_create(0, ^{
-        [self handleViewResize];
-        [self reConfigStreamViewRealtimeAndReloadSettings:YES reloadOnscreenWidgets:NO];
-    });
-    _delayedRemoveExtScreen = block;
-    dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayInSeconds * NSEC_PER_SEC));
-    dispatch_after(delayTime, dispatch_get_main_queue(), block);
 }
 
 - (void)controllerArrivalWithPlayerIndex:(int8_t)index{
+#if !TARGET_OS_TV
     if(index == 0 && _oscProfile.gamepadOverlayEnabled){
         if (@available(iOS 13.0, *)) {
             [self loadAbstractGamepadOverlayIfNeeded];
         }
     }
+#endif
+}
+
+#if !TARGET_OS_TV
+// Temporary onboarding suppression never changes the profile's overlay preference.
+- (BOOL)shouldShowGamepadOverlay {
+    NSString *profileName = _onboardingWidgetProfileName ?: _oscProfile.name;
+    BOOL embedWithDefaultLayout = _onboardingWidgetProfileName
+        ? _onboardingWidgetProfileEmbedsDefaultLayout : _oscProfile.embedWithDefaultLayout;
+    BOOL onboardingPending = [StreamViewOnboarding shouldSuppressGamepadOverlayForWidgetProfileName:profileName embedWithDefaultLayout:embedWithDefaultLayout inView:self.view];
+    return !_streamOnboarding.superview && !onboardingPending &&
+        OnScreenWidgetView.gamepadOverlayFLag && [_controllerSupport getConnectedGamepadCount] > 0;
+}
+
+- (void)updateGamepadOverlayVisibilityForOnboarding {
+    BOOL shouldShow = [self shouldShowGamepadOverlay];
+    _virtualGamepadOverlay.hidden = !shouldShow;
+    if (shouldShow && !_virtualGamepadOverlay) [self loadAbstractGamepadOverlayIfNeeded];
 }
 
 - (void)toggleGamepadOverlayWithOverlayEnabled:(BOOL)overlayEnabled API_AVAILABLE(ios(13.0)){
@@ -2347,9 +3235,11 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         
-        if (self->_virtualGamepadOverlay != nil || self.view.window == nil) {
+        if (self->_virtualGamepadOverlay != nil) {
+            [self updateGamepadOverlayVisibilityForOnboarding];
             return;
         }
+        if (self.view.window == nil) return;
         
         BOOL usesXboxFaceButtons = self->_settings.emulatedControllerType.intValue == LI_CTYPE_XBOX;
         
@@ -2365,13 +3255,17 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         overlayView.closeButtonDelegate = self;
         overlayView.center = CGPointMake(self.view.bounds.size.width-standardWidth/2-20, self.view.bounds.size.height-standardhHeight/2-20);
         overlayView.userInteractionEnabled = YES;
+        // Set visibility before attaching: controller arrival can precede guide installation.
+        overlayView.hidden = ![self shouldShowGamepadOverlay];
         [self.view addSubview:overlayView];
         [overlayView registerUserInteraction];
         [overlayView scheduleCloseButtonHideIfNeeded];
         
         self->_virtualGamepadOverlay = overlayView;
+        [self updateGamepadOverlayVisibilityForOnboarding];
     });
 }
+#endif
 
 - (void)startStreamViewInteractionTimer {
     [_streamView startInteractionTimer];

@@ -10,6 +10,9 @@ import Foundation
 import GameController
 import ObjectiveC
 import UIKit
+import SwiftUI
+
+// MARK: - Controller Navigation
 
 final class ControllerNavigationElement: NSObject {
     var control:ControllerElement
@@ -27,11 +30,16 @@ private var controllerNavigationHighlightGenerationKey: UInt8 = 0
 private var controllerMouseCurvePreviewViewKey: UInt8 = 0
 private var controllerMouseCurvePreviewDismissWorkItemKey: UInt8 = 0
 private let settingsControllerNavigationHighlightedIdentifierKey = "SettingsControllerNavigationHighlightedIdentifier"
+private var deeplinkNavigationHighlightKey: UInt8 = 0
 private let hostControllerNavigationHighlightedUUIDKey = "HostControllerNavigationHighlightedUUID"
 private let settingsExcludedControllerNavigationSectionIdentifiers: Set<String> = [
     "SettingsSectionTouch&Controller",
     "SettingsSectionPencil"
 ]
+
+private func isProfileSelectorNavigationDelegate(_ delegate: AnyObject) -> Bool {
+    return delegate is ProfileSelectorViewController
+}
 
 @available(iOS 13.0, *)
 private final class ControllerMouseCurvePreviewView: UIView {
@@ -152,42 +160,6 @@ private final class ControllerMouseCurvePreviewView: UIView {
     }
 }
 
-private final class ControllerDrivenUIKitAnimationWakeToken {
-    private var wakeView: UIView?
-    private var toggled = false
-
-    func wake(attachedTo view: UIView) {
-        let container = view.window ?? view
-        let wakeView = preparedWakeView(in: container)
-
-        toggled.toggle()
-        UIView.animate(
-            withDuration: 0.6,
-            delay: 0,
-            options: [.allowUserInteraction, .beginFromCurrentState],
-            animations: {
-                wakeView.alpha = self.toggled ? 0.002 : 0.001
-            }
-        )
-    }
-
-    private func preparedWakeView(in container: UIView) -> UIView {
-        if let wakeView, wakeView.superview === container {
-            return wakeView
-        }
-
-        wakeView?.removeFromSuperview()
-
-        let wakeView = UIView(frame: CGRect(x: -2, y: -2, width: 1, height: 1))
-        wakeView.isUserInteractionEnabled = false
-        wakeView.backgroundColor = .black
-        wakeView.alpha = 0.001
-        container.addSubview(wakeView)
-        self.wakeView = wakeView
-        return wakeView
-    }
-}
-
 @available(iOS 13.0, *)
 @objc protocol ControllerNavigatorRadialMenuDelegate: AnyObject {
     func controllerNavigatorDidSelect(item: RadialMenuItem)
@@ -203,6 +175,13 @@ private final class ControllerDrivenUIKitAnimationWakeToken {
     func persistControllerNavigationHighlight()
     func restoreControllerNavigationHighlight()
     func restoreControllerNavigationHighlightAfterSettingsModeSwitch()
+}
+
+/// SwiftUI menus whose available button actions change as navigation moves between rows/layers.
+@available(iOS 13.0, tvOS 13.0, *)
+protocol ControllerMenuNavigationDelegate: ControllerUINavigationDelegate {
+    var allControllerNavigationButtonElements: [ControllerNavigationElement] { get }
+    func clearMenuControllerNavigationHighlight()
 }
 
 protocol ControllerNavigationHighlightTargetProviding: AnyObject {
@@ -230,6 +209,7 @@ protocol ControllerCollectionNavigationDelegate: ControllerUINavigationDelegate 
 final class ControllerNavigator: NSObject {
     typealias Handler = (_ buttonDict: NSDictionary, _ gamepad: GCExtendedGamepad, _ element: GCControllerElement) -> Void
 
+    @objc static var shouldBlockAppControllerNavigator:Bool = false
     private static weak var listeningController: GCController?
     static weak var radialMenuDelegate: ControllerNavigatorRadialMenuDelegate?
     @objc static weak var uiNavigationDelegate: ControllerUINavigationDelegate?
@@ -281,6 +261,7 @@ final class ControllerNavigator: NSObject {
     
     @objc static var localRadialMenuButton: ControllerElement = .leftShoulder
     @objc static var customPositionForLocalRadialMenuButton: ControllerElementPosition = .left
+    @objc static var enableStreamingControllerNavigation: Bool = true
     @objc static var streamingRadialMenuButton: ControllerElement = .leftShoulder
     @objc static var customPositionForStreamingRadialMenuButton: ControllerElementPosition = .left
     @objc static var streamingRadialMenuDelay: TimeInterval = 0
@@ -309,6 +290,7 @@ final class ControllerNavigator: NSObject {
     }
     
     static var settingsFavoriteReorderActive: Bool = false
+    static var settingsSectionNavigationHoldActive: Bool = false
     static var settingsReadTipPendingToken = 0
     static var settingsReadTipPendingWorkItem: DispatchWorkItem?
     static var settingsReadTipPressedAgain = false
@@ -317,15 +299,10 @@ final class ControllerNavigator: NSObject {
     static var navigationTimer: SafeTimer?
     private static let navigationInitialRepeatDelay: TimeInterval = 0.23
     private static let navigationContinuousRepeatInterval: TimeInterval = 0.177
-    private static let controllerDrivenUIKitAnimationWakeToken = ControllerDrivenUIKitAnimationWakeToken()
     @objc static weak var controllerNavigationHighlightedView: UIView?
     private static let installAlertControllerNavigationHook: Void = {
         UIAlertController.installControllerNavigationDelegateHook()
     }()
-
-    static func wakeControllerDrivenUIKitAnimationIfNeeded(attachedTo view: UIView) {
-        controllerDrivenUIKitAnimationWakeToken.wake(attachedTo: view)
-    }
 
     @objc static func setRadialMenuDelegate(_ delegate: ControllerNavigatorRadialMenuDelegate?) {
         _ = installAlertControllerNavigationHook
@@ -387,6 +364,9 @@ final class ControllerNavigator: NSObject {
         
         restartListening()
         GamepadNavigationIllustrationHud.updateHud()
+        if let mainFrameVC = uiNavigationDelegate as? MainFrameViewController {
+            mainFrameVC.restoreControllerNavigationHighlight()
+        }
     }
 
     @objc static func restoreUINavigationHighlight() {
@@ -535,12 +515,32 @@ final class ControllerNavigator: NSObject {
     
     private static func navigateContinuously(downward: Bool) {
         navigationTimer?.clean()
-        uiNavigationDelegate?.navigateByController(downward: downward)
+        let move: () -> Void
+        if let settings = uiNavigationDelegate as? SettingsViewController,
+           let store = settings.swiftUISettingsStore, store.isActive {
+            // Capture before either main-queue hop; centering invalidates this generation.
+            let generation = store.currentHighlightMoveGeneration
+            move = { [weak settings, weak store] in
+                PublicUtils.runOnMain {
+                    guard let settings, let store, store.isActive, settings.hasNoPresentedVC,
+                          uiNavigationDelegate === settings,
+                          generation == store.currentHighlightMoveGeneration else { return }
+                    if store.menuMode == .favorite, settingsFavoriteReorderActive {
+                        store.moveHighlightedFavorite(by: downward ? 1 : -1)
+                    } else {
+                        store.moveHighlight(by: downward ? 1 : -1, cancellationGeneration: generation)
+                    }
+                }
+            }
+        } else {
+            move = { uiNavigationDelegate?.navigateByController(downward: downward) }
+        }
+        move()
         navigationTimer = SafeTimer(
             interval: navigationContinuousRepeatInterval,
             delay: navigationInitialRepeatDelay
         ) {
-            uiNavigationDelegate?.navigateByController(downward: downward)
+            move()
         }
         navigationTimer?.restart(minimumRunCount: 0)
     }
@@ -553,6 +553,7 @@ final class ControllerNavigator: NSObject {
 
     @objc static func stop() {
         ControllerUtil.stopListeningPrimaryController(stopListenToRadialMenuButton: true)
+        settingsSectionNavigationHoldActive = false
         radialMenuView?.dismiss()
         radialMenuView = nil
         GamepadNavigationIllustrationHud.clearHud()
@@ -569,6 +570,7 @@ final class ControllerNavigator: NSObject {
                 (uiNavigationDelegate as? ControllerCollectionNavigationDelegate)?.clearCollectionControllerNavigationHighlightForControllerNavigator()
             }
 
+            (uiNavigationDelegate as? ControllerMenuNavigationDelegate)?.clearMenuControllerNavigationHighlight()
             controllerNavigationHighlightedView = nil
         }
     }
@@ -583,7 +585,7 @@ final class ControllerNavigator: NSObject {
             if radialMenuState == .disconnectAndQuit {
                 radialMenuView?.dismiss()
                 radialMenuView = nil
-                StreamFrameViewController.sharedInstance().returnToMainFrame()
+                StreamFrameViewController.sharedInstance().disconnectRemoteSession()
                 break
             }
             else {
@@ -608,13 +610,16 @@ final class ControllerNavigator: NSObject {
                 radialMenuState = .main
                 updateRadialMenu()
             }
+        case .textInput:
+            StreamFrameViewController.sharedInstance().remoteTextInputForTvOS()
         case .theme:
             let targetTheme: UIUserInterfaceStyle = ThemeManager.userInterfaceStyle() == .light ? .dark : .light
             DispatchQueue.main.async {
                 ThemeManager.setUserInterfaceStyle(targetTheme)
-                if let mainFrameVC = radialMenuDelegate as? MainFrameViewController, let settingsViewVC = mainFrameVC.settingsViewController {
-                    settingsViewVC.appThemeSelector.selectedSegmentIndex = targetTheme.rawValue
-                }
+#if !os(tvOS)
+
+                // sync swiftUISettings selector for theme change: to be dealt with
+#endif
             }
             let dataMan = DataManager()
             let settings = dataMan.retrieveSettings()
@@ -629,7 +634,9 @@ final class ControllerNavigator: NSObject {
                     DispatchQueue.main.asyncAfter(deadline: .now()+0.3) {
                         if let settingViewVC = uiNavigationDelegate as? SettingsViewController {
                             settingViewVC.expandGamepadSection()
-                            settingViewVC.highlightViewForControllerNavigator(by: "controllerNavigationStack")
+                            DispatchQueue.main.asyncAfter(deadline: .now()+0.22) {
+                                settingViewVC.highlightViewForControllerNavigator(by: "controllerNavigationStack")
+                            }
                         }
                     }
                 }
@@ -673,6 +680,9 @@ final class ControllerNavigator: NSObject {
                 if radialMenuState == .moreOptions {
                     if mainFrameVC.isStreaming() {
                         RadialMenuOverlayView.menuSectors.append(RadialMenuSector(title: "Game Profiles".localized, subtitle: "", symbol:PublicUtils.iOS18Available ? "gamecontroller.circle" : "gamecontroller.fill", item: .gameProfiles))
+                        if PublicUtils.isTVOS {
+                            RadialMenuOverlayView.menuSectors.append(RadialMenuSector(title: "Text Input".localized, subtitle: "", symbol:"keyboard.badge.ellipsis", item: .textInput))
+                        }
                         RadialMenuOverlayView.menuSectors.append(RadialMenuSector(title: "=toolbox".localized, subtitle: "", symbol: "apple.terminal", item: .toolbox))
                     }
                     else {
@@ -693,12 +703,12 @@ final class ControllerNavigator: NSObject {
                 RadialMenuOverlayView.menuSectors.append(RadialMenuSector(title: "Settings Menu".localized, subtitle: "", symbol: "sidebar.left", item: .settings))
                 
                 if mainFrameVC.settingsViewExpanded {
-                    if mainFrameVC.settingsViewController.currentSettingsMenuMode == .AllSettings {
+                    if mainFrameVC.settingsViewController.currentSettingsMenuMode == .all {
                         RadialMenuOverlayView.menuSectors.append(RadialMenuSector(title: "Favorite Settings".localized, subtitle: "", symbol: "bookmark", item: .favoriteSettings))
                         RadialMenuOverlayView.menuSectors.appendIfNotContains(gameProfileItem)
                         RadialMenuOverlayView.menuSectors.appendIfNotContains(navigationSettingsItem)
                     }
-                    if mainFrameVC.settingsViewController.currentSettingsMenuMode == .FavoriteSettings {
+                    if mainFrameVC.settingsViewController.currentSettingsMenuMode == .favorite {
                         RadialMenuOverlayView.menuSectors.append(RadialMenuSector(title: "All Settings".localized, subtitle: "", symbol: "circle.grid.3x3", item: .allSettings))
                     }
                 }
@@ -724,6 +734,7 @@ final class ControllerNavigator: NSObject {
     private static func listenToRadialMenuStick() {
         let radialMenuStick: ControllerElement = radialMenuButtonPosition == .right ? .leftStick : .rightStick
         ControllerUtil.listenPrimaryControllerStick(radialMenuStick) { offsetVector in
+            if ControllerNavigator.shouldBlockAppControllerNavigator {return}
             GamepadNavigationIllustrationHud.updateActionState(for: radialMenuStick, isInAction: hypot(offsetVector.dx, offsetVector.dy) >= 0.1)
             if let selectedItem = radialMenuView?.updateSelection(
                 xOffset: offsetVector.dx,
@@ -747,6 +758,8 @@ final class ControllerNavigator: NSObject {
         radialMenuState = .main
         radialMenuButton = mainFrameVC.isStreaming() ? streamingRadialMenuButton : localRadialMenuButton
         ControllerUtil.listenPrimaryControllerButton(radialMenuButton) { pressed in
+            guard PublicUtils.isTVOS || !mainFrameVC.isStreaming() || enableStreamingControllerNavigation else { return }
+            if ControllerNavigator.shouldBlockAppControllerNavigator {return}
             GamepadNavigationIllustrationHud.updateActionState(for: radialMenuButton, isInAction: pressed)
             if pressed {
                 radialMenuPressDownTimestamp = CACurrentMediaTime()
@@ -772,21 +785,25 @@ final class ControllerNavigator: NSObject {
                 }
             }
             else {
-                guard CACurrentMediaTime() - radialMenuPressDownTimestamp > 0.035 else {
-                    return
-                }
-                radialMenuButtonPressed = false
-                radialMenuDelayTimer?.clean()
-                stickReleasedInRadialMenu = false
-                if radialMenuView == nil, let vc = uiNavigationDelegate as? StreamFrameViewController, vc.hasNoPresentedVC {
-                    ControllerSupport.sharedInstance()?.sendNavigationButtonPress()
-                    return
-                }
-                radialMenuView?.dismiss()
-                radialMenuView = nil
-                ControllerNavigator.updateUINavigationDelegateState()
+                dimissRadialMenu()
             }
         }
+    }
+    
+    @objc static func dimissRadialMenu() {
+        guard CACurrentMediaTime() - radialMenuPressDownTimestamp > 0.035 else {
+            return
+        }
+        radialMenuButtonPressed = false
+        radialMenuDelayTimer?.clean()
+        stickReleasedInRadialMenu = false
+        if radialMenuView == nil, let vc = uiNavigationDelegate as? StreamFrameViewController, vc.hasNoPresentedVC {
+            ControllerSupport.sharedInstance()?.sendNavigationButtonPress()
+            return
+        }
+        radialMenuView?.dismiss()
+        radialMenuView = nil
+        ControllerNavigator.updateUINavigationDelegateState()
     }
     
     private static func listenToNavigationCluster() {
@@ -797,15 +814,22 @@ final class ControllerNavigator: NSObject {
         let leftNavButton: ControllerElement = ControllerNavigator.radialMenuButtonPosition == .right ? .dpadLeft : .x
         let rightNavButton: ControllerElement = ControllerNavigator.radialMenuButtonPosition == .right ? .dpadRight : .b
 
-        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || mainFrameVC.settingsExpandedInStreamView || uiNavigationDelegate is ToolboxViewController || uiNavigationDelegate is ProfileSelectorViewController {
+        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || mainFrameVC.settingsExpandedInStreamView || uiNavigationDelegate is ToolboxViewController || isProfileSelectorNavigationDelegate(uiNavigationDelegate) || uiNavigationDelegate is ControllerMenuNavigationDelegate {
             let verticalNavigationAxis: ControllerElement = ControllerNavigator.radialMenuButtonPosition == .right ? .leftStickY : .rightStickY
             ControllerUtil.listenPrimaryControllerStickAxis(verticalNavigationAxis, threshold: 0.6) {state in
                 GamepadNavigationIllustrationHud.updateActionState(for: verticalNavigationAxis, isInAction: state != .orderedSame)
+                // Invalidate queued repeats even if an overlay now blocks navigation.
+                if state == .orderedSame {
+                    navigationTimer?.clean()
+                    (uiNavigationDelegate as? SettingsViewController)?.swiftUISettingsStore?.cancelPendingHighlightMoves()
+                    return
+                }
                 guard radialMenuView == nil else {return}
+                if ControllerNavigator.shouldBlockAppControllerNavigator {return}
                 switch state {
                 case .orderedAscending:
                     if navigationTimer?.isRunning() != true {
-                        if uiNavigationDelegate is SettingsViewController {
+                        if uiNavigationDelegate is SettingsViewController || uiNavigationDelegate is ControllerMenuNavigationDelegate {
                             navigateContinuously(downward: true)
                         }
                         if uiNavigationDelegate is ControllerCollectionNavigationDelegate {
@@ -814,7 +838,7 @@ final class ControllerNavigator: NSObject {
                     }
                 case .orderedDescending:
                     if navigationTimer?.isRunning() != true {
-                        if uiNavigationDelegate is SettingsViewController {
+                        if uiNavigationDelegate is SettingsViewController || uiNavigationDelegate is ControllerMenuNavigationDelegate {
                             navigateContinuously(downward: false)
                         }
                         if uiNavigationDelegate is ControllerCollectionNavigationDelegate {
@@ -822,28 +846,31 @@ final class ControllerNavigator: NSObject {
                         }
                     }
                 case .orderedSame:
-                    navigationTimer?.clean()
+                    break // Centering is handled before the overlay/blocking guards.
                 }
             }
             ControllerUtil.listenPrimaryControllerButton(upNavButton) {pressed in 
                 GamepadNavigationIllustrationHud.updateActionState(for: upNavButton, isInAction: pressed)
                 if pressed {
+                    if ControllerNavigator.shouldBlockAppControllerNavigator {return}
                     uiNavigationDelegate.navigateByController(downward: false)
                 }
             }
             ControllerUtil.listenPrimaryControllerButton(downNavButton) {pressed in
                 GamepadNavigationIllustrationHud.updateActionState(for: downNavButton, isInAction: pressed)
                 if pressed {
+                    if ControllerNavigator.shouldBlockAppControllerNavigator {return}
                     uiNavigationDelegate.navigateByController(downward: true)
                 }
             }
         }
                 
-        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || uiNavigationDelegate is ToolboxViewController || uiNavigationDelegate is ProfileSelectorViewController {
+        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || uiNavigationDelegate is ToolboxViewController || isProfileSelectorNavigationDelegate(uiNavigationDelegate) || uiNavigationDelegate is ControllerMenuNavigationDelegate {
             let horizontalNavigationAxis: ControllerElement = ControllerNavigator.radialMenuButtonPosition == .right ? .leftStickX : .rightStickX
             ControllerUtil.listenPrimaryControllerStickAxis(horizontalNavigationAxis, threshold: 0.6) {state in
                 GamepadNavigationIllustrationHud.updateActionState(for: horizontalNavigationAxis, isInAction: state != .orderedSame)
                 guard radialMenuView == nil else {return}
+                if ControllerNavigator.shouldBlockAppControllerNavigator {return}
                 switch state {
                 case .orderedAscending:
                     if navigationTimer?.isRunning() != true {
@@ -864,12 +891,14 @@ final class ControllerNavigator: NSObject {
             ControllerUtil.listenPrimaryControllerButton(leftNavButton) {pressed in
                 GamepadNavigationIllustrationHud.updateActionState(for: leftNavButton, isInAction: pressed)
                 if pressed {
+                    if ControllerNavigator.shouldBlockAppControllerNavigator {return}
                     uiNavigationDelegate.navigateByController(forward: false)
                 }
             }
             ControllerUtil.listenPrimaryControllerButton(rightNavButton) {pressed in
                 GamepadNavigationIllustrationHud.updateActionState(for: rightNavButton, isInAction: pressed)
                 if pressed {
+                    if ControllerNavigator.shouldBlockAppControllerNavigator {return}
                     uiNavigationDelegate.navigateByController(forward: true)
                 }
             }
@@ -880,14 +909,17 @@ final class ControllerNavigator: NSObject {
     @objc static func listenToControllerMouse() {
         guard radialMenuState == .mouseModeEnabled else { return }
         ControllerUtil.listenPrimaryControllerButton(controllerMouseLeftButton){ pressed in
+            if ControllerNavigator.shouldBlockAppControllerNavigator {return}
             GamepadNavigationIllustrationHud.updateActionState(for: controllerMouseLeftButton, isInAction: pressed)
             LiSendMouseButtonEvent(CChar(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE), BUTTON_LEFT)
         }
         ControllerUtil.listenPrimaryControllerButton(controllerMouseRightButton){ pressed in
+            if ControllerNavigator.shouldBlockAppControllerNavigator {return}
             GamepadNavigationIllustrationHud.updateActionState(for: controllerMouseRightButton, isInAction: pressed)
             LiSendMouseButtonEvent(CChar(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE), BUTTON_RIGHT)
         }
         ControllerUtil.listenPrimaryControllerStick(controllerMouseStick){ offsetVector in
+            if ControllerNavigator.shouldBlockAppControllerNavigator {return}
             GamepadNavigationIllustrationHud.updateActionState(for: controllerMouseStick, isInAction: hypot(offsetVector.dx, offsetVector.dy) >= 0.1)
             // print("performRadialMenuAction mouse \(offsetVector) \(CACurrentMediaTime())")
             controllerMouseInputX = offsetVector.dx
@@ -895,6 +927,7 @@ final class ControllerNavigator: NSObject {
         }
         let wheelStick: ControllerElement = controllerMouseStick == .rightStick ? .leftStick : .rightStick
         ControllerUtil.listenPrimaryControllerStick(wheelStick) { offsetVector in
+            if ControllerNavigator.shouldBlockAppControllerNavigator {return}
             GamepadNavigationIllustrationHud.updateActionState(for: wheelStick, isInAction: hypot(offsetVector.dx, offsetVector.dy) >= 0.1)
             controllerMouseWheelInputX = offsetVector.dx
             controllerMouseWheelInputY = offsetVector.dy
@@ -907,7 +940,7 @@ final class ControllerNavigator: NSObject {
             GamepadNavigationIllustrationHud.clearHud()
             return
         }
-                
+                        
         ControllerUtil.stopListeningPrimaryController()
         GamepadNavigationIllustrationHud.resetActionStates()
         
@@ -918,7 +951,7 @@ final class ControllerNavigator: NSObject {
         listenToNavigationCluster()
 
         /*
-        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || mainFrameVC.settingsExpandedInStreamView || uiNavigationDelegate is ToolboxViewController || uiNavigationDelegate is ProfileSelectorViewController {
+        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || mainFrameVC.settingsExpandedInStreamView || uiNavigationDelegate is ToolboxViewController || isProfileSelectorNavigationDelegate(uiNavigationDelegate) {
             let verticalNavigationAxis: ControllerElement = ControllerNavigator.radialMenuButtonPosition == .right ? .leftStickY : .rightStickY
             ControllerUtil.listenPrimaryControllerStickAxis(verticalNavigationAxis, threshold: 0.6) {state in
                 GamepadNavigationIllustrationHud.updateActionState(for: verticalNavigationAxis, isInAction: state != .orderedSame)
@@ -948,7 +981,7 @@ final class ControllerNavigator: NSObject {
             }
         }
         
-        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || uiNavigationDelegate is ToolboxViewController || uiNavigationDelegate is ProfileSelectorViewController {
+        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || uiNavigationDelegate is ToolboxViewController || isProfileSelectorNavigationDelegate(uiNavigationDelegate) {
             let horizontalNavigationAxis: ControllerElement = ControllerNavigator.radialMenuButtonPosition == .right ? .leftStickX : .rightStickX
             ControllerUtil.listenPrimaryControllerStickAxis(horizontalNavigationAxis, threshold: 0.6) {state in
                 GamepadNavigationIllustrationHud.updateActionState(for: horizontalNavigationAxis, isInAction: state != .orderedSame)
@@ -973,8 +1006,13 @@ final class ControllerNavigator: NSObject {
         }
          */
 
-        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || mainFrameVC.settingsExpandedInStreamView || uiNavigationDelegate is UIAlertController || uiNavigationDelegate is ProfileSelectorViewController || uiNavigationDelegate is ToolboxViewController {
-            let navigations = uiNavigationDelegate.getNavigationElements()
+        if let uiNavigationDelegate = uiNavigationDelegate, !mainFrameVC.isStreaming() || mainFrameVC.settingsExpandedInStreamView || uiNavigationDelegate is UIAlertController || isProfileSelectorNavigationDelegate(uiNavigationDelegate) || uiNavigationDelegate is ToolboxViewController || uiNavigationDelegate is ControllerMenuNavigationDelegate {
+            // Register every possible host-card button once. The active card resolves
+            // its current action when the button is pressed, even if its state changed.
+            let navigations = uiNavigationDelegate is HostCollectionViewController
+                ? HostCardNavigationAction.allCases.map(\.element)
+                : (uiNavigationDelegate as? ControllerMenuNavigationDelegate)?.allControllerNavigationButtonElements
+                    ?? uiNavigationDelegate.getNavigationElements()
             let buttonNavigations = navigations.filter({$0.control.type == .button})
             // let stickNavigations = navigations.filter({$0.control.type == .stick || $0.control.type == .stickAxis})
             
@@ -983,6 +1021,7 @@ final class ControllerNavigator: NSObject {
                 if buttonNavigation.control == radialMenuButton {continue}
                 if listenedControls.contains(buttonNavigation.control) {continue}
                 ControllerUtil.listenPrimaryControllerButton(buttonNavigation.control) {pressed in
+                    if ControllerNavigator.shouldBlockAppControllerNavigator {return}
                     buttonNavigation.isInAction = pressed
                     GamepadNavigationIllustrationHud.updateActionState(for: buttonNavigation.control, isInAction: pressed)
                     uiNavigationDelegate.uiButtonActionForControllerNavigator(pressed: pressed, from: buttonNavigation)
@@ -1013,6 +1052,478 @@ final class ControllerNavigator: NSObject {
     
 }
 
+// MARK: - Hosting Controller Focus Policy
+
+/// Hosting controllers must participate in the focus policy themselves: a full-screen
+/// presentation can become the focus system's locked environment, bypassing root preferences.
+@available(iOS 13.0, tvOS 13.0, *)
+class ControllerNavigationHostingController<Content: View>: UIHostingController<Content> {
+#if os(tvOS)
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        ControllerFocusSinkCoordinator.refresh(for: self)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        ControllerFocusSinkCoordinator.refresh(for: self)
+    }
+
+    override var preferredFocusEnvironments: [UIFocusEnvironment] {
+        if let sink = ControllerFocusSinkCoordinator.preferredFocusSink(for: self) {
+            return [sink]
+        }
+        return super.preferredFocusEnvironments
+    }
+
+    override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool {
+        ControllerFocusSinkCoordinator.shouldUpdateFocus(context, in: viewIfLoaded?.window)
+    }
+#endif
+}
+
+#if os(tvOS)
+// MARK: - Focus Sink Coordination
+
+/// One sink per app window, hosted outside scrolling content in the current presentation root.
+@available(tvOS 13.0, *)
+@MainActor
+@objc(ControllerFocusSinkCoordinator)
+final class ControllerFocusSinkCoordinator: NSObject {
+    private final class FocusSinkView: UIView {
+        override var canBecomeFocused: Bool { true }
+    }
+
+    @MainActor private final class WindowSession {
+        weak var window: UIWindow?
+        let sink = FocusSinkView(frame: CGRect(x: 1, y: 1, width: 2, height: 2))
+        var refreshScheduled = false
+        var isRefreshing = false
+
+        init(window: UIWindow) {
+            self.window = window
+            sink.backgroundColor = .clear
+            sink.accessibilityIdentifier = "VoidLinkFocusSink"
+        }
+
+        var systemInteractionEnabled: Bool {
+            (window?.rootViewController as? GCEventViewController)?.controllerUserInteractionEnabled == true
+        }
+
+        func refresh() {
+            guard !isRefreshing, let window, let root = window.rootViewController else { return }
+            isRefreshing = true
+            defer { isRefreshing = false }
+            // Leave the sink attached and eligible while the keyboard owns focus.
+            // Hiding it would invalidate the application's remembered focus target.
+            guard !systemInteractionEnabled else { return }
+
+            // Follow only presentation roots, never a child whose view may itself be a ScrollView.
+            var owner = root
+            while let presented = owner.presentedViewController, !presented.isBeingDismissed {
+                owner = presented
+            }
+            guard let hostView = owner.viewIfLoaded else { return }
+            if sink.superview !== hostView {
+                sink.removeFromSuperview()
+                hostView.addSubview(sink)
+            }
+            hostView.bringSubviewToFront(sink)
+            guard sink.window === window, !window.isHidden else { return }
+            if #available(tvOS 15.0, *), let system = UIFocusSystem.focusSystem(for: sink) {
+                guard system.focusedItem !== sink else { return }
+                system.requestFocusUpdate(to: sink)
+                system.updateFocusIfNeeded()
+            } else {
+                owner.setNeedsFocusUpdate()
+                owner.updateFocusIfNeeded()
+            }
+        }
+    }
+
+    private static let sessions = NSMapTable<UIWindow, WindowSession>.weakToStrongObjects()
+    // Dismissed alerts can lose both view.window and presentingViewController before
+    // viewDidDisappear. Keep their session until the controller itself is released.
+    private static let controllerSessions = NSMapTable<UIViewController, WindowSession>.weakToStrongObjects()
+
+    @objc static func install() {
+        _ = lifecycleHooksInstalled
+    }
+
+    @objc(registerWindow:)
+    static func register(window: UIWindow) {
+        install()
+        if sessions.object(forKey: window) == nil {
+            sessions.setObject(WindowSession(window: window), forKey: window)
+        }
+        refresh(window: window)
+    }
+
+    @objc(refreshForController:)
+    static func refresh(for controller: UIViewController) {
+        guard let session = session(for: controller), let window = session.window else { return }
+        controllerSessions.setObject(session, forKey: controller)
+        refresh(window: window)
+    }
+
+    private static func refresh(window: UIWindow) {
+        guard let session = sessions.object(forKey: window) else { return }
+        session.refresh()
+        // A presentation/dismissal can finish attaching its view after the lifecycle callback.
+        guard !session.refreshScheduled else { return }
+        session.refreshScheduled = true
+        DispatchQueue.main.async { [weak session] in
+            guard let session else { return }
+            session.refreshScheduled = false
+            session.refresh()
+        }
+    }
+
+    @objc(preferredFocusSinkForWindow:)
+    static func preferredFocusSink(for window: UIWindow) -> UIView? {
+        guard let session = sessions.object(forKey: window), !session.systemInteractionEnabled,
+              session.sink.window === window else { return nil }
+        return session.sink
+    }
+
+    @objc(preferredFocusSinkForController:)
+    static func preferredFocusSink(for controller: UIViewController) -> UIView? {
+        guard let window = session(for: controller)?.window else { return nil }
+        return preferredFocusSink(for: window)
+    }
+
+    @objc(shouldUpdateFocus:inWindow:)
+    static func shouldUpdateFocus(_ context: UIFocusUpdateContext, in window: UIWindow?) -> Bool {
+        let window = window ?? context.nextFocusedView?.window ?? context.previouslyFocusedView?.window
+        if let root = window?.rootViewController as? GCEventViewController,
+           root.controllerUserInteractionEnabled { return true }
+        return context.nextFocusedItem == nil || context.nextFocusedItem is FocusSinkView
+    }
+
+    private static func session(for controller: UIViewController) -> WindowSession? {
+        var candidate: UIViewController? = controller
+        var visited = Set<ObjectIdentifier>()
+        while let current = candidate, visited.insert(ObjectIdentifier(current)).inserted {
+            if let window = current.viewIfLoaded?.window, let session = sessions.object(forKey: window) {
+                return session
+            }
+            if let session = controllerSessions.object(forKey: current), session.window != nil {
+                return session
+            }
+            // A presenting root can have view.window == nil during a full-screen modal.
+            let known = sessions.objectEnumerator()?.allObjects as? [WindowSession] ?? []
+            if let session = known.first(where: { $0.window?.rootViewController === current }) {
+                return session
+            }
+            candidate = current.parent ?? current.presentingViewController
+        }
+        return nil
+    }
+
+    private static let lifecycleHooksInstalled: Void = {
+        let selectors: [(Selector, Selector)] = [
+            (#selector(UIViewController.viewWillAppear(_:)), #selector(UIViewController.vl_focusSinkViewWillAppear(_:))),
+            (#selector(UIViewController.viewDidAppear(_:)), #selector(UIViewController.vl_focusSinkViewDidAppear(_:))),
+            (#selector(UIViewController.viewDidDisappear(_:)), #selector(UIViewController.vl_focusSinkViewDidDisappear(_:)))
+        ]
+        for (original, replacement) in selectors {
+            guard let originalMethod = class_getInstanceMethod(UIViewController.self, original),
+                  let replacementMethod = class_getInstanceMethod(UIViewController.self, replacement) else { continue }
+            method_exchangeImplementations(originalMethod, replacementMethod)
+        }
+    }()
+}
+
+
+#endif
+
+// MARK: - Navigation Scroll Coordinator
+
+/// Per-scroll-container geometry and scrolling. Navigation order and actions stay with the page.
+final class ControllerNavigationScrollCoordinator {
+    static let usesSwiftUIScroll = PublicUtils.iOS18Available && PublicUtils.isIPhone
+
+    let coordinateSpaceName = "ControllerNavigationContent-" + UUID().uuidString
+    private(set) weak var scrollView: UIScrollView?
+    private(set) var anchorRects: [String: CGRect] = [:]
+    var pendingTargetID: String?
+
+    func register(scrollView: UIScrollView?) {
+        self.scrollView = scrollView
+    }
+
+    /// Geometry is registered by the SwiftUI rows in this container's named coordinate space.
+    @discardableResult
+    func updateAnchorRects(_ anchors: [String: CGRect]) -> Bool {
+        guard !Self.usesSwiftUIScroll, !rectMapsApproximatelyEqual(anchorRects, anchors) else { return false }
+        anchorRects = anchors
+        return true
+    }
+
+    func consumePendingTargetIfReady() -> String? {
+        guard scrollView != nil, let id = pendingTargetID, anchorRects[id] != nil else { return nil }
+        pendingTargetID = nil
+        return id
+    }
+
+    func stopScrolling() {
+        guard let scrollView else { return }
+        let offset = scrollView.contentOffset
+        scrollView.layer.removeAllAnimations()
+        scrollView.setContentOffset(offset, animated: false)
+    }
+
+    static func verticalOffsetRange(in scrollView: UIScrollView) -> ClosedRange<CGFloat> {
+        let minimum = -scrollView.adjustedContentInset.top
+        let maximum = max(minimum, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+        return minimum...maximum
+    }
+
+    static func enclosingScrollView(for attachmentView: UIView?) -> UIScrollView? {
+        var ancestor = attachmentView?.superview
+        while let view = ancestor {
+            if let scrollView = view as? UIScrollView { return scrollView }
+            ancestor = view.superview
+        }
+        return nil
+    }
+
+    /// Centers the target and clamps the offset to the scrollable range.
+    /// Callbacks let pages cancel their own interactions and refresh hit testing.
+    func scrollTo(
+        _ id: String, animated: Bool = true,
+        willScroll: () -> Void = {},
+        didScroll: @escaping (UIScrollView) -> Void = { _ in }
+    ) {
+        guard !Self.usesSwiftUIScroll, let scrollView, let rect = anchorRects[id] else { return }
+        let range = Self.verticalOffsetRange(in: scrollView)
+        let targetY = min(max(rect.midY - scrollView.bounds.height / 2, range.lowerBound), range.upperBound)
+        guard abs(scrollView.contentOffset.y - targetY) > 0.5 else {
+            didScroll(scrollView)
+            return
+        }
+        willScroll()
+        scrollView.layer.removeAllAnimations()
+        let targetOffset = CGPoint(x: scrollView.contentOffset.x, y: targetY)
+        guard animated else {
+            scrollView.setContentOffset(targetOffset, animated: false)
+            didScroll(scrollView)
+            return
+        }
+        UIView.animate(
+            withDuration: 0.1, delay: 0,
+            options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut],
+            animations: { scrollView.contentOffset = targetOffset },
+            completion: { _ in didScroll(scrollView) }
+        )
+    }
+
+    /// The native SwiftUI path remains available as an explicit override for highlight restoration.
+    @available(iOS 14.0, tvOS 14.0, *)
+    @MainActor
+    func scrollTo(
+        _ id: String, using proxy: ScrollViewProxy, forceSwiftUI: Bool = false,
+        willScroll: () -> Void = {}, didScroll: @escaping () -> Void = {}
+    ) {
+        if Self.usesSwiftUIScroll || forceSwiftUI {
+            withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(id, anchor: .center) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: didScroll)
+        } else {
+            scrollTo(id, willScroll: willScroll, didScroll: { _ in didScroll() })
+        }
+    }
+
+    private func rectMapsApproximatelyEqual(_ lhs: [String: CGRect], _ rhs: [String: CGRect]) -> Bool {
+        guard lhs.count == rhs.count, Set(lhs.keys) == Set(rhs.keys) else { return false }
+        return lhs.allSatisfy { id, rect in
+            guard let other = rhs[id] else { return false }
+            return abs(rect.minX - other.minX) <= 0.5 && abs(rect.minY - other.minY) <= 0.5
+                && abs(rect.width - other.width) <= 0.5 && abs(rect.height - other.height) <= 0.5
+        }
+    }
+}
+
+// MARK: - Controller Navigation Highlight
+
+@available(iOS 13.0, tvOS 13.0, *)
+private struct ControllerNavigationHighlightFillColorKey: EnvironmentKey {
+    static let defaultValue: Color? = nil
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+extension EnvironmentValues {
+    var controllerNavigationHighlightFillColor: Color? {
+        get { self[ControllerNavigationHighlightFillColorKey.self] }
+        set { self[ControllerNavigationHighlightFillColorKey.self] = newValue }
+    }
+}
+
+struct ControllerNavigationHighlightStyle {
+    var cornerRadius: CGFloat = 8
+    var outwardInset: CGFloat = 0
+    var legacyOutwardInset: CGFloat = 0
+    var legacyExpandsHorizontally: Bool = false
+    var legacyExpandsVertically: Bool = false
+    var legacyLineWidth: CGFloat = 4
+
+    fileprivate static var usesLegacyTVOSBorder: Bool {
+        PublicUtils.isTVOS && !PublicUtils.tvOS26Aavailable
+    }
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+private struct ControllerNavigationHighlightBackground: View {
+    @Environment(\.controllerNavigationHighlightFillColor) private var fillColor
+    let isHighlighted: Bool
+    let style: ControllerNavigationHighlightStyle
+
+    private var borderColor: Color {
+        let alpha: CGFloat = ThemeManager.userInterfaceStyle() == .dark ? 0.85 : 0.93
+        return Color(ThemeManager.appPrimaryColor.withAlphaComponent(alpha))
+    }
+
+    var body: some View {
+        Group {
+            if ControllerNavigationHighlightStyle.usesLegacyTVOSBorder {
+                GeometryReader { geometry in
+                    let leftOutset = style.legacyExpandsHorizontally ? style.legacyOutwardInset : 0
+                    let verticalOutset = style.legacyExpandsVertically ? style.legacyOutwardInset : 0
+                    Group {
+                        if style.legacyExpandsHorizontally {
+                            RoundedRectangle(cornerRadius: style.cornerRadius + style.legacyOutwardInset)
+                                .stroke(isHighlighted ? borderColor : .clear, lineWidth: style.legacyLineWidth)
+                        } else {
+                            RoundedRectangle(cornerRadius: style.cornerRadius + style.legacyOutwardInset)
+                                .strokeBorder(isHighlighted ? borderColor : .clear, lineWidth: style.legacyLineWidth)
+                        }
+                    }
+                    .frame(
+                        width: geometry.size.width + leftOutset,
+                        height: geometry.size.height + verticalOutset * 2
+                    )
+                    .position(x: geometry.size.width / 2 - leftOutset / 2, y: geometry.size.height / 2)
+                }
+            } else {
+                RoundedRectangle(cornerRadius: style.cornerRadius)
+                    .fill(isHighlighted ? (fillColor ?? Color(ThemeManager.appPrimaryColorWithAlpha)) : .clear)
+            }
+        }
+        .padding(-style.outwardInset)
+        .allowsHitTesting(false)
+    }
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+private struct ControllerNavigationHighlightModifier: ViewModifier {
+    let isHighlighted: Bool
+    let isEnabled: Bool
+    let style: ControllerNavigationHighlightStyle
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            // Legacy tvOS strokes extend beyond the row and must render above sibling rows.
+            if ControllerNavigationHighlightStyle.usesLegacyTVOSBorder {
+                content.overlay(ControllerNavigationHighlightBackground(isHighlighted: isHighlighted, style: style))
+                    .zIndex(isHighlighted ? 1 : 0)
+            } else {
+                content.background(ControllerNavigationHighlightBackground(isHighlighted: isHighlighted, style: style))
+            }
+        } else {
+            content
+        }
+    }
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+extension View {
+    func controllerNavigationHighlight(
+        isHighlighted: Bool,
+        isEnabled: Bool = true,
+        style: ControllerNavigationHighlightStyle = .init()
+    ) -> some View {
+        modifier(ControllerNavigationHighlightModifier(isHighlighted: isHighlighted, isEnabled: isEnabled, style: style))
+    }
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+struct ControllerNavigationAnchorPreferenceKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+private struct ControllerNavigationCoordinateSpaceKey: EnvironmentKey {
+    static let defaultValue = "ControllerNavigationContent"
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+extension EnvironmentValues {
+    var controllerNavigationCoordinateSpaceName: String {
+        get { self[ControllerNavigationCoordinateSpaceKey.self] }
+        set { self[ControllerNavigationCoordinateSpaceKey.self] = newValue }
+    }
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+private struct ControllerNavigationAnchorRegistration: ViewModifier {
+    let id: String
+    let isHidden: Bool
+    let registersAnchor: Bool
+    @Environment(\.controllerNavigationCoordinateSpaceName) private var coordinateSpaceName
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if registersAnchor && !ControllerNavigationScrollCoordinator.usesSwiftUIScroll {
+            content.background(GeometryReader { geometry in
+                Color.clear.preference(
+                    key: ControllerNavigationAnchorPreferenceKey.self,
+                    value: isHidden ? [:] : [id: geometry.frame(in: .named(coordinateSpaceName))]
+                )
+            })
+        } else {
+            content
+        }
+    }
+}
+
+@available(iOS 13.0, tvOS 13.0, *)
+extension View {
+    func controllerNavigationAnchor(
+        id: String, isHidden: Bool = false, registersAnchor: Bool = true
+    ) -> some View {
+        modifier(ControllerNavigationAnchorRegistration(id: id, isHidden: isHidden, registersAnchor: registersAnchor))
+    }
+
+    func controllerNavigationScrollSpace(_ coordinator: ControllerNavigationScrollCoordinator) -> some View {
+        coordinateSpace(name: coordinator.coordinateSpaceName)
+            .environment(\.controllerNavigationCoordinateSpaceName, coordinator.coordinateSpaceName)
+    }
+}
+
+#if os(tvOS)
+@available(tvOS 13.0, *)
+extension UIViewController {
+    @objc fileprivate func vl_focusSinkViewWillAppear(_ animated: Bool) {
+        vl_focusSinkViewWillAppear(animated)
+        ControllerFocusSinkCoordinator.refresh(for: self)
+    }
+
+    @objc fileprivate func vl_focusSinkViewDidAppear(_ animated: Bool) {
+        vl_focusSinkViewDidAppear(animated)
+        ControllerFocusSinkCoordinator.refresh(for: self)
+    }
+
+    @objc fileprivate func vl_focusSinkViewDidDisappear(_ animated: Bool) {
+        vl_focusSinkViewDidDisappear(animated)
+        ControllerFocusSinkCoordinator.refresh(for: self)
+    }
+}
+#endif
+
 @available(iOS 13.0, *)
 extension SettingsViewController: ControllerUINavigationDelegate {
     @objc(showControllerMouseCurvePreviewWithExpo:)
@@ -1022,7 +1533,30 @@ extension SettingsViewController: ControllerUINavigationDelegate {
         }
     }
 
+    func cancelControllerMouseCurvePreviewDismiss() {
+        PublicUtils.runOnMain { [weak self] in
+            self?.controllerMouseCurvePreviewDismissWorkItem?.cancel()
+            self?.controllerMouseCurvePreviewDismissWorkItem = nil
+        }
+    }
+
+    func scheduleControllerMouseCurvePreviewDismiss() {
+        PublicUtils.runOnMain { [weak self] in
+            self?.scheduleControllerMouseCurvePreviewDismissOnMain()
+        }
+    }
+
+    func dismissControllerMouseCurvePreview() {
+        PublicUtils.runOnMain { [weak self] in
+            self?.dismissControllerMouseCurvePreviewOnMain()
+        }
+    }
+
     @objc func persistControllerNavigationHighlight() {
+        if let store = swiftUISettingsStore, store.isActive {
+            store.persistHighlight()
+            return
+        }
         guard let highlightedView = ControllerNavigator.controllerNavigationHighlightedView,
               let identifier = controllerNavigationPersistenceIdentifier(for: highlightedView) else {
             return
@@ -1057,52 +1591,120 @@ extension SettingsViewController: ControllerUINavigationDelegate {
 
         if previewView.superview == nil {
             previewView.alpha = 0
-            view.addSubview(previewView)
-            let preferredWidth = previewView.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.72)
+            guard let containerView = view.window ?? view else { return }
+            containerView.addSubview(previewView)
+            let containerSafeArea = containerView.safeAreaLayoutGuide
+            let preferredWidth = previewView.widthAnchor.constraint(
+                equalTo: containerSafeArea.widthAnchor,
+                multiplier: 0.72
+            )
             preferredWidth.priority = .defaultHigh
             NSLayoutConstraint.activate([
-                previewView.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+                previewView.centerXAnchor.constraint(equalTo: containerSafeArea.centerXAnchor),
+                previewView.centerYAnchor.constraint(equalTo: containerSafeArea.centerYAnchor),
                 previewView.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
                 preferredWidth,
-                previewView.heightAnchor.constraint(equalToConstant: 190),
-                previewView.bottomAnchor.constraint(equalTo: controllerMouseExpoStack.topAnchor, constant: -10)
+                previewView.heightAnchor.constraint(equalToConstant: 190)
             ])
         }
 
-        view.bringSubviewToFront(previewView)
+        previewView.superview?.bringSubviewToFront(previewView)
         UIView.animate(withDuration: 0.12) {
             previewView.alpha = 1
         }
+    }
 
+    private func scheduleControllerMouseCurvePreviewDismissOnMain() {
+        guard controllerMouseCurvePreviewView != nil else { return }
         controllerMouseCurvePreviewDismissWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self, weak previewView] in
-            UIView.animate(withDuration: 0.18, animations: {
-                previewView?.alpha = 0
-            }, completion: { _ in
-                previewView?.removeFromSuperview()
-                if self?.controllerMouseCurvePreviewView === previewView {
-                    self?.controllerMouseCurvePreviewView = nil
-                }
-            })
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.dismissControllerMouseCurvePreviewOnMain()
         }
         controllerMouseCurvePreviewDismissWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: workItem)
     }
 
+    private func dismissControllerMouseCurvePreviewOnMain() {
+        controllerMouseCurvePreviewDismissWorkItem?.cancel()
+        controllerMouseCurvePreviewDismissWorkItem = nil
+        guard let previewView = controllerMouseCurvePreviewView else { return }
+        UIView.animate(withDuration: 0.18, animations: {
+            previewView.alpha = 0
+        }, completion: { [weak self, weak previewView] _ in
+            previewView?.removeFromSuperview()
+            if self?.controllerMouseCurvePreviewView === previewView {
+                self?.controllerMouseCurvePreviewView = nil
+            }
+        })
+    }
+
     @objc func restoreControllerNavigationHighlight() {
         guard ControllerNavigator.enabled, ControllerUtil.primaryGCController != nil else {return}
         PublicUtils.runOnMain { [weak self] in
+            if let store = self?.swiftUISettingsStore, store.isActive {
+                store.restoreHighlight()
+                return
+            }
             self?.restoreControllerNavigationHighlightOnMain()
         }
     }
 
     @objc func restoreControllerNavigationHighlightAfterSettingsModeSwitch() {
         PublicUtils.runOnMain { [weak self] in
+            if let store = self?.swiftUISettingsStore, store.isActive {
+                store.restoreHighlight()
+                return
+            }
             self?.restoreControllerNavigationHighlightAfterSettingsModeSwitchOnMain()
         }
     }
     
     @objc func uiButtonActionForControllerNavigator(pressed: Bool, from navigation: ControllerNavigationElement) {
+        if let store = swiftUISettingsStore, store.isActive {
+            if navigation.action == "holdToNavSection" {
+                store.setSectionNavigationHoldActive(pressed)
+                return
+            }
+            if navigation.action == "holdToReorder" {
+                handleControllerNavigationReorderHold(pressed: pressed)
+                return
+            }
+            if navigation.action == "readTip" || navigation.action == "doublePressToDelete" || navigation.action == "doublePressToAddFavorite" {
+                PublicUtils.runOnMain { [weak self] in
+                    self?.handleControllerNavigationReadTip(pressed: pressed)
+                }
+                return
+            }
+            guard pressed else {
+                guard navigation.action == "widgetOperationBackward" ||
+                        navigation.action == "widgetOperationForward" else { return }
+                ControllerNavigator.navigationTimer?.clean()
+                return
+            }
+            PublicUtils.runOnMain {
+                switch navigation.action {
+                case "widgetOperationBackward":
+                    self.startSwiftUIContinuousSliderOperation(
+                        store: store,
+                        forward: false,
+                        navigation: navigation
+                    )
+                case "widgetOperationForward":
+                    self.startSwiftUIContinuousSliderOperation(
+                        store: store,
+                        forward: true,
+                        navigation: navigation
+                    )
+                default: break
+                }
+            }
+            return
+        }
+
+        if navigation.action == "holdToNavSection" {
+            ControllerNavigator.settingsSectionNavigationHoldActive = pressed && currentSettingsMenuMode == .all
+            return
+        }
         let isHighlightingUIStack = ControllerNavigator.controllerNavigationHighlightedView is UIStackView
         
         if navigation.action == "holdToReorder", isHighlightingUIStack {
@@ -1128,20 +1730,55 @@ extension SettingsViewController: ControllerUINavigationDelegate {
             }
         }
     }
+
+    /// Mirrors UIKit's UISlider controller path: apply once immediately, then
+    /// after 80 ms repeat every 30 ms while the physical button remains down.
+    /// The store itself uses the same 2% range step as UISlider.step(...).
+    private func startSwiftUIContinuousSliderOperation(
+        store: SettingsSession,
+        forward: Bool,
+        navigation: ControllerNavigationElement
+    ) {
+        ControllerNavigator.navigationTimer?.clean()
+        store.operateHighlighted(forward: forward)
+        guard store.highlightedSettingIsSlider else { return }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            guard navigation.isInAction, store.highlightedSettingIsSlider else { return }
+            ControllerNavigator.navigationTimer = SafeTimer(interval: 0.03) {
+                PublicUtils.runOnMain {
+                    guard navigation.isInAction, store.highlightedSettingIsSlider else {
+                        ControllerNavigator.navigationTimer?.clean()
+                        return
+                    }
+                    store.operateHighlighted(forward: forward)
+                }
+            }
+            ControllerNavigator.navigationTimer?.restart()
+        }
+    }
     
     func getNavigationElements() -> [ControllerNavigationElement] {
+        if let store = swiftUISettingsStore, store.isActive {
+            return store.navigationElements()
+        }
         var elements: [ControllerNavigationElement] = []
-        elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .a, action: "readTip"))
-        if self.currentSettingsMenuMode == .AllSettings {
-            elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .a, action: "doublePressToAddFavorite"))
+        elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadDown : .y, action: "readTip"))
+        if self.currentSettingsMenuMode == .all {
+            elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadDown : .y, action: "doublePressToAddFavorite"))
         }
-        if self.currentSettingsMenuMode == .FavoriteSettings {
-            elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .a, action: "doublePressToDelete"))
-            elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadDown : .y, action: "holdToReorder"))
+        if self.currentSettingsMenuMode == .favorite {
+            elements.append(ControllerNavigationElement(control: ControllerNavigator.radialMenuButtonPosition == .left ? .dpadDown : .y, action: "doublePressToDelete"))
+            elements.append(ControllerNavigationElement(control: ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .a, action: "holdToReorder"))
         }
+        
         elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButton, action: "radialMenu"))
         elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .rightStickY : .leftStickY, action: "menuNavigation"))
         elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .abxy : .dpad, action: "menuNavigation"))
+        
+        if self.currentSettingsMenuMode == .all {
+            elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .a, action: "holdToNavSection"))
+        }
 
         elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadLeft : .x, action: "widgetOperationBackward"))
         elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadRight : .b, action: "widgetOperationForward"))
@@ -1150,7 +1787,16 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     
     func navigateByController(downward:Bool) {
         guard self.hasNoPresentedVC else {return}
-        if currentSettingsMenuMode == .FavoriteSettings,
+        if let store = swiftUISettingsStore, store.isActive {
+            if store.menuMode == .favorite,
+               ControllerNavigator.settingsFavoriteReorderActive {
+                store.moveHighlightedFavorite(by: downward ? 1 : -1)
+                return
+            }
+            store.moveHighlight(by: downward ? 1 : -1)
+            return
+        }
+        if currentSettingsMenuMode == .favorite,
            ControllerNavigator.settingsFavoriteReorderActive {
             moveHighlightedFavoriteSettingStack(by: downward ? 1 : -1)
             return
@@ -1164,10 +1810,16 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     
     func uiWidgetActionForControllerNavigator(forward: Bool, from navigation:ControllerNavigationElement) {
         guard self.hasNoPresentedVC else {return}
+        if let store = swiftUISettingsStore, store.isActive {
+            PublicUtils.runOnMain {
+                store.operateHighlighted(forward: forward)
+            }
+            return
+        }
 
         if let highlightedView = ControllerNavigator.controllerNavigationHighlightedView, highlightedView is UIButton {
             if let section = highlightedView.superview as? MenuSectionView {
-                ControllerNavigator.wakeControllerDrivenUIKitAnimationIfNeeded(attachedTo: highlightedView)
+                SettingsControlAnimationWake.wake(attachedTo: highlightedView)
                 DispatchQueue.main.async{
                     section.toggleFold()
                 }
@@ -1186,9 +1838,10 @@ extension SettingsViewController: ControllerUINavigationDelegate {
                         } while !selector.isEnabledForSegment(at: targetIndex)
                         selector.sendActions(for: .valueChanged)
                     }
-                    ControllerNavigator.wakeControllerDrivenUIKitAnimationIfNeeded(attachedTo: selector)
+                    SettingsControlAnimationWake.wake(attachedTo: selector)
                     DispatchQueue.main.async(execute: updateSelector)
                 }
+#if !os(tvOS)
                 if let uiSwitch = view as? UISwitch {
                     guard uiSwitch.isEnabled else {continue}
                     uiSwitch.isOn = !uiSwitch.isOn
@@ -1206,6 +1859,7 @@ extension SettingsViewController: ControllerUINavigationDelegate {
                         ControllerNavigator.navigationTimer?.restart()
                     }
                 }
+#endif
             }
         }
     }
@@ -1223,6 +1877,10 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     }
     
     func highlightViewForControllerNavigator(by identifer: String?){
+        if let store = swiftUISettingsStore, store.isActive {
+            store.applyHighlight(identifer, scrollIntoView: true)
+            return
+        }
         let targets = controllerNavigationRestorableTargets()
         let selectableTargets = targets.filter { isControllerNavigationSelectableTarget($0) }
         guard !selectableTargets.isEmpty else {
@@ -1279,7 +1937,7 @@ extension SettingsViewController: ControllerUINavigationDelegate {
 
     private func controllerNavigationRestorableTargets() -> [UIView] {
         var targets: [UIView] = []
-        if currentSettingsMenuMode == .FavoriteSettings || currentSettingsMenuMode == .RemoveSettingItem,
+        if currentSettingsMenuMode == .favorite || currentSettingsMenuMode == .removeSettingItem,
            let parentStack = parentStack {
             targets.append(contentsOf: visibleFavoriteSettingStacks(in: parentStack))
         }
@@ -1320,7 +1978,7 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     }
 
     func controllerNavigationPersistenceIdentifier(for view: UIView) -> String? {
-        if currentSettingsMenuMode == .FavoriteSettings || currentSettingsMenuMode == .RemoveSettingItem,
+        if currentSettingsMenuMode == .favorite || currentSettingsMenuMode == .removeSettingItem,
            let topLevelStack = topLevelFavoriteSettingStack(containing: view),
            let identifier = topLevelStack.accessibilityIdentifier,
            !identifier.isEmpty {
@@ -1349,7 +2007,17 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     }
 
     private func handleControllerNavigationReorderHold(pressed: Bool) {
-        guard currentSettingsMenuMode == .FavoriteSettings else {
+        if let store = swiftUISettingsStore, store.isActive {
+            guard store.menuMode == .favorite else {
+                ControllerNavigator.settingsFavoriteReorderActive = false
+                return
+            }
+            ControllerNavigator.settingsFavoriteReorderActive = pressed
+            return
+        }
+        
+#if !os(tvOS)
+        guard currentSettingsMenuMode == .favorite else {
             ControllerNavigator.settingsFavoriteReorderActive = false
             return
         }
@@ -1361,7 +2029,7 @@ extension SettingsViewController: ControllerUINavigationDelegate {
 
         guard ControllerNavigator.settingsFavoriteReorderActive else { return }
         ControllerNavigator.settingsFavoriteReorderActive = false
-        saveFavoriteSettingStackIdentifiers()
+#endif
     }
 
     private func handleControllerNavigationReadTip(pressed: Bool) {
@@ -1393,38 +2061,24 @@ extension SettingsViewController: ControllerUINavigationDelegate {
             guard ControllerNavigator.settingsReadTipPendingToken == token else { return }
 
             if ControllerNavigator.settingsReadTipPressedAgain {
-                
-                switch self?.currentSettingsMenuMode {
-                case .FavoriteSettings:
-                    self?.removeHighlightedFavoriteSettingStack()
-                case .AllSettings:
-                    if let highlitedStack = ControllerNavigator.controllerNavigationHighlightedView as? UIStackView {
-                        self?.addSetting(toFavorite: highlitedStack)
-                        DispatchQueue.main.async {
-                            if AlertControllerUtil.autoCompletion {return}
-                            AlertControllerUtil.autoCompletion = true
-                            AlertControllerUtil.showAlert(
-                                in: self,
-                                title: LocalizationHelper.localizedString(forKey: ""),
-                                message: "Setting added to favorite".localized,
-                                withCancel: false,
-                                buttonTitle: "",
-                                countdown: 1,
-                                completion: {
-                            })
-                        }
-                    }
-                default:
-                    break
+                if let store = self?.swiftUISettingsStore, store.isActive {
+                    store.performFavoriteDoublePress()
                 }
-                
+                else {
+#if !os(tvOS)
+                    switch self?.currentSettingsMenuMode {
+                    case .favorite:
+                        self?.removeHighlightedFavoriteSettingStack()
+                    default:
+                        break
+                    }
+#endif
+                }
                 // print("self?.cancelPendingControllerNavigationReadTip(resetSuppressNextRelease: false)");
 
             } else {
                 self?.performControllerNavigationReadTip()
             }
-            
-
             self?.cancelPendingControllerNavigationReadTip(resetSuppressNextRelease: false)
         }
         ControllerNavigator.settingsReadTipPendingWorkItem = workItem
@@ -1442,6 +2096,10 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     }
 
     private func performControllerNavigationReadTip() {
+        if let store = swiftUISettingsStore, store.isActive {
+            store.performReadTip()
+            return
+        }
         guard let stack = ControllerNavigator.controllerNavigationHighlightedView as? UIStackView,
               stack.hasInfoTag || stack.isGameProfileSetting else {
             return
@@ -1454,8 +2112,9 @@ extension SettingsViewController: ControllerUINavigationDelegate {
         }
     }
 
+#if !os(tvOS)
     private func removeHighlightedFavoriteSettingStack() {
-        guard currentSettingsMenuMode == .FavoriteSettings,
+        guard currentSettingsMenuMode == .favorite,
               let parentStack = parentStack,
               let highlightedView = ControllerNavigator.controllerNavigationHighlightedView,
               let stack = topLevelFavoriteSettingStack(containing: highlightedView) else {
@@ -1468,7 +2127,6 @@ extension SettingsViewController: ControllerUINavigationDelegate {
 
         parentStack.removeArrangedSubview(stack)
         stack.removeFromSuperview()
-        saveFavoriteSettingStackIdentifiers()
         parentStack.setNeedsLayout()
 
         UIView.animate(withDuration: 0.12) {
@@ -1484,6 +2142,7 @@ extension SettingsViewController: ControllerUINavigationDelegate {
         let targetIndex = min(nextVisibleIndex, visibleStacksAfterRemoval.count - 1)
         highlightControllerNavigationView(visibleStacksAfterRemoval[targetIndex])
     }
+    #endif
 
     private func visibleFavoriteSettingStacks(in parentStack: UIStackView) -> [UIStackView] {
         return parentStack.arrangedSubviews.compactMap { $0 as? UIStackView }.filter {
@@ -1498,7 +2157,7 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     }
 
     private func moveHighlightedFavoriteSettingStackOnMain(by offset: Int) {
-        guard currentSettingsMenuMode == .FavoriteSettings,
+        guard currentSettingsMenuMode == .favorite,
               let parentStack = parentStack,
               let highlightedView = ControllerNavigator.controllerNavigationHighlightedView,
               let stack = topLevelFavoriteSettingStack(containing: highlightedView),
@@ -1548,6 +2207,36 @@ extension SettingsViewController: ControllerUINavigationDelegate {
 
     private func moveControllerNavigationSelection(by offset: Int) {
         let allTargets = controllerNavigationTargets(skippingDisabledStacks: false)
+        if ControllerNavigator.settingsSectionNavigationHoldActive,
+           currentSettingsMenuMode == .all {
+            let sectionHeaders = allTargets.filter(isControllerNavigationSectionHeader)
+            guard !sectionHeaders.isEmpty else {
+                clearControllerNavigationHighlight()
+                return
+            }
+
+            let nextHeaderIndex: Int
+            if let highlightedView = ControllerNavigator.controllerNavigationHighlightedView,
+               let currentHeaderIndex = sectionHeaders.firstIndex(where: { $0 === highlightedView }) {
+                nextHeaderIndex = (currentHeaderIndex + offset + sectionHeaders.count) % sectionHeaders.count
+            } else if let highlightedView = ControllerNavigator.controllerNavigationHighlightedView,
+                      let currentLayoutIndex = allTargets.firstIndex(where: { $0 === highlightedView }) {
+                let headerLayoutIndices = sectionHeaders.compactMap { header in
+                    allTargets.firstIndex(where: { $0 === header })
+                }
+                if offset >= 0 {
+                    nextHeaderIndex = headerLayoutIndices.firstIndex(where: { $0 > currentLayoutIndex }) ?? 0
+                } else {
+                    nextHeaderIndex = headerLayoutIndices.lastIndex(where: { $0 < currentLayoutIndex }) ?? (sectionHeaders.count - 1)
+                }
+            } else {
+                nextHeaderIndex = offset >= 0 ? 0 : sectionHeaders.count - 1
+            }
+
+            highlightControllerNavigationView(sectionHeaders[nextHeaderIndex])
+            return
+        }
+
         let targets = allTargets.filter { isControllerNavigationSelectableTarget($0) }
         guard !targets.isEmpty else {
             clearControllerNavigationHighlight()
@@ -1585,12 +2274,12 @@ extension SettingsViewController: ControllerUINavigationDelegate {
         guard let parentStack = parentStack else { return [] }
 
         switch currentSettingsMenuMode {
-        case .FavoriteSettings, .RemoveSettingItem:
+        case .favorite, .removeSettingItem:
             return favoriteSettingsControllerNavigationTargets(
                 in: parentStack,
                 skippingDisabledStacks: skippingDisabledStacks
             )
-        case .AllSettings:
+        case .all:
             break
         @unknown default:
             break
@@ -1622,7 +2311,7 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     private func controllerNavigationTargetsIncludingUnavailable() -> [UIView] {
         guard let parentStack = parentStack else { return [] }
         
-        if currentSettingsMenuMode == .FavoriteSettings || currentSettingsMenuMode == .RemoveSettingItem {
+        if currentSettingsMenuMode == .favorite || currentSettingsMenuMode == .removeSettingItem {
             return parentStack.arrangedSubviews.compactMap { $0 as? UIStackView }
         }
         
@@ -1700,7 +2389,7 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     }
 
     private func isControllerNavigationSelectableTarget(_ view: UIView) -> Bool {
-        if currentSettingsMenuMode == .FavoriteSettings || currentSettingsMenuMode == .RemoveSettingItem {
+        if currentSettingsMenuMode == .favorite || currentSettingsMenuMode == .removeSettingItem {
             return true
         }
 
@@ -1798,6 +2487,10 @@ extension SettingsViewController: ControllerUINavigationDelegate {
     }
 
     fileprivate func clearControllerNavigationHighlightForControllerNavigator() {
+        if let store = swiftUISettingsStore, store.isActive {
+            store.clearHighlight()
+            return
+        }
         clearControllerNavigationHighlight()
     }
 
@@ -1839,6 +2532,23 @@ extension SettingsViewController: ControllerUINavigationDelegate {
 
 @available(iOS 13.0, *)
 extension ControllerCollectionNavigationDelegate {
+    var isShowingDeeplinkNavigationHighlight: Bool {
+        get { objc_getAssociatedObject(self, &deeplinkNavigationHighlightKey) as? Bool == true }
+        set { objc_setAssociatedObject(self, &deeplinkNavigationHighlightKey, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
+    }
+
+    func showDeeplinkNavigationHighlight(at indexPath: IndexPath) {
+        isShowingDeeplinkNavigationHighlight = true
+        controllerNavigationHighlightItemForControllerNavigator(at: indexPath, animated: false)
+    }
+
+    func finishDeeplinkNavigationHighlight() {
+        isShowingDeeplinkNavigationHighlight = false
+        if !ControllerNavigator.enabled || ControllerUtil.primaryGCController == nil {
+            clearCollectionControllerNavigationHighlightForControllerNavigator()
+        }
+    }
+
     var controllerNavigationSelectedIndexPath: IndexPath? {
         get {
             objc_getAssociatedObject(self, &controllerNavigationSelectedIndexPathKey) as? IndexPath
@@ -1876,12 +2586,11 @@ extension ControllerCollectionNavigationDelegate {
     }
 
     func applyControllerNavigationHighlight(to cell: UICollectionViewCell, highlighted: Bool) {
-        if self is ProfileSelectorViewController {
+        if isProfileSelectorNavigationDelegate(self) {
             return
         }
         clearControllerNavigationHighlightBorder(in: cell)
-        guard highlighted else { return }
-        let highlightedView = controllerNavigationHighlightTargetView(for: cell)
+        guard highlighted, let highlightedView = controllerNavigationHighlightTargetView(for: cell) else { return }
         let isDarkTheme = ThemeManager.userInterfaceStyle() == .dark
         if self is ToolboxViewController {
             highlightedView.layer.borderColor = UIColor.systemOrange.withAlphaComponent(isDarkTheme ? 0.8 : 0.97).cgColor
@@ -1889,7 +2598,12 @@ extension ControllerCollectionNavigationDelegate {
         }
         else {
             highlightedView.layer.borderColor = ThemeManager.appPrimaryColor.withAlphaComponent(isDarkTheme ? 0.85 : 0.93).cgColor
-            highlightedView.layer.borderWidth = (self is HostCollectionViewController) ? 3 : 5
+            if PublicUtils.isTVOS {
+                highlightedView.layer.borderWidth = (self is HostCollectionViewController) ? 6 : 6.5
+            }
+            else {
+                highlightedView.layer.borderWidth = (self is HostCollectionViewController) ? 3 : 5
+            }
         }
         (cell as? ControllerNavigationHighlightTargetProviding)?.controllerNavigationHighlightDidApply()
     }
@@ -1909,7 +2623,12 @@ extension ControllerCollectionNavigationDelegate {
         }
     }
 
-    private func controllerNavigationHighlightTargetView(for cell: UICollectionViewCell) -> UIView {
+    private func controllerNavigationHighlightTargetView(for cell: UICollectionViewCell) -> UIView? {
+        if let hostCell = cell as? HostCell {
+            // The card owns the rounded corners even before it has been laid out.
+            return hostCell.cardView
+        }
+
         if let highlightProvider = cell as? ControllerNavigationHighlightTargetProviding {
             return highlightProvider.controllerNavigationHighlightTargetView
         }
@@ -1921,7 +2640,7 @@ extension ControllerCollectionNavigationDelegate {
         return cell.contentView
     }
 
-    private func controllerNavigationContentView(in cell: UICollectionViewCell) -> UIView? {
+    fileprivate func controllerNavigationContentView(in cell: UICollectionViewCell) -> UIView? {
         let contentSubviews = cell.contentView.subviews.filter {
             !$0.isHidden && $0.alpha > 0.01 && !$0.bounds.isEmpty
         }
@@ -1986,7 +2705,7 @@ extension ControllerCollectionNavigationDelegate {
         guard ControllerNavigator.enabled, ControllerUtil.primaryGCController != nil else {return}
 
         PublicUtils.runOnMain { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isShowingDeeplinkNavigationHighlight else { return }
 
             if let hostCollectionVC = self as? HostCollectionViewController {
                 self.restoreHostControllerNavigationHighlight(in: hostCollectionVC)
@@ -2015,25 +2734,46 @@ extension ControllerCollectionNavigationDelegate {
         return controllerNavigationContentView(in: cell)
     }
 
+    private func currentControllerNavigationHostCard() -> HostCardView? {
+        guard let hostCollection = self as? HostCollectionViewController,
+              let indexPath = controllerNavigationSelectedIndexPath,
+              indexPath.item >= 0, indexPath.item < hostCollection.items.count,
+              let host = hostCollection.items[indexPath.item] as? TemporaryHost,
+              let cell = currentControllerNavigationCell() as? HostCell,
+              let card = cell.cardView, card.host === host else { return nil }
+        return card
+    }
+
+#if os(tvOS)
+    private func currentControllerNavigationApp(in mainFrame: MainFrameViewController) -> TemporaryApp? {
+        guard let index = controllerNavigationSelectedIndexPath?.item,
+              let apps = mainFrame.sortedAppList, apps.indices.contains(index) else { return nil }
+        return apps[index]
+    }
+#endif
+
     func controllerNavigationPerformDefaultButtonAction(pressed: Bool, from navigation: ControllerNavigationElement) {
         PublicUtils.runOnMain { [weak self] in
             guard let self else { return }
 
             if pressed {
-                if self is HostCollectionViewController {
-                    guard let hostCardView = self.currentControllerNavigationContentView() as? HostCardView else { return }
-                    
-                    switch navigation.action {
-                    case "launchPairWake":
-                        hostCardView.launchButtonTapped()
-                        hostCardView.pairButtonTapped()
-                        hostCardView.wakeupButtonTapped()
-                    case "applications":
-                        hostCardView.appButtonTapped()
-                    default:
-                        break
-                    }
+                if let hostCollection = self as? HostCollectionViewController {
+                    guard ControllerNavigator.uiNavigationDelegate === hostCollection else { return }
+                    self.currentControllerNavigationHostCard()?.performNavigationAction(for: navigation.control)
+                    return
                 }
+#if os(tvOS)
+                if navigation.action == HostCardNavigationAction.addToTopShelf.rawValue ||
+                    navigation.action == HostCardNavigationAction.removeFromTopShelf.rawValue {
+                    if let presenter = self as? MainFrameViewController,
+                       ControllerNavigator.uiNavigationDelegate === presenter,
+                       presenter.isInAppView(), presenter.hasNoPresentedVC,
+                       let app = self.currentControllerNavigationApp(in: presenter), let host = app.host {
+                        DeeplinkCoordinator.toggleTopShelf(host: host, app: app, presenter: presenter)
+                    }
+                    return
+                }
+#endif
                 if let mainFrameVC = self as? MainFrameViewController {
                     let appView = self.currentControllerNavigationContentView() as? UIAppView
                     switch navigation.action {
@@ -2052,14 +2792,30 @@ extension ControllerCollectionNavigationDelegate {
     }
     
     func controllerNavigationDefaultNavigationElements() -> [ControllerNavigationElement] {
+        let isLeft = ControllerNavigator.radialMenuButtonPosition == .left
+        let menu = ControllerNavigationElement(control: ControllerNavigator.radialMenuButton, action: "radialMenu")
+        let stick = ControllerNavigationElement(control: isLeft ? .rightStick : .leftStick, action: "focusNavigation")
+        let directional = ControllerNavigationElement(control: isLeft ? .abxy : .dpad, action: "focusNavigation")
+        guard self is HostCollectionViewController || self is MainFrameViewController else {
+            return [menu, stick, directional]
+        }
+
         var elements: [ControllerNavigationElement] = []
-        elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButton, action: "radialMenu"))
-        elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .rightStick : .leftStick, action: "focusNavigation"))
-        elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .abxy : .dpad, action: "focusNavigation"))
-        if self is HostCollectionViewController {elements.append(ControllerNavigationElement(control: ControllerNavigator.radialMenuButtonPosition == .left ? .dpadRight : .a, action: "applications"))}
-        if self is HostCollectionViewController {elements.append(ControllerNavigationElement(control: ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .x, action: "launchPairWake"))}
-        if self is MainFrameViewController {elements.append(ControllerNavigationElement(control: ControllerNavigator.radialMenuButtonPosition == .left ? .dpadRight : .a, action: "launch"))}
-        if self is MainFrameViewController {elements.append(ControllerNavigationElement(control: ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .b, action: "quitApp"))}
+        if let mainFrame = self as? MainFrameViewController {
+            elements.append(ControllerNavigationElement(control: isLeft ? .dpadRight : .a, action: "launch"))
+            elements.append(ControllerNavigationElement(control: isLeft ? .dpadUp : .b, action: "quitApp"))
+#if os(tvOS)
+            var action = HostCardNavigationAction.addToTopShelf
+            if let app = currentControllerNavigationApp(in: mainFrame), let host = app.host,
+               DeeplinkCoordinator.isOnTopShelf(host: host, app: app) {
+                action = .removeFromTopShelf
+            }
+            elements.append(ControllerNavigationElement(control: isLeft ? .dpadDown : .y, action: action.rawValue))
+#endif
+        } else if let card = currentControllerNavigationHostCard() {
+            elements.append(contentsOf: card.getNavElements())
+        }
+        elements.append(contentsOf: [directional, stick, menu])
         return elements
     }
     
@@ -2135,29 +2891,41 @@ extension ControllerCollectionNavigationDelegate {
     }
 
     private func persistAppControllerNavigationHighlight() {
-        guard let appView = currentControllerNavigationContentView() as? UIAppView,
-              let appID = appView.app.id,
-              !appID.isEmpty,
-              let host = appView.app.host else {
+        guard let mainFrameVC = self as? MainFrameViewController,
+              let host = mainFrameVC.sortedAppList.first?.host,
+              let appID = host.controllerNavigationHighlightedAppID,
+              !appID.isEmpty else {
             return
         }
-        host.controllerNavigationHighlightedAppID = appID
         DataManager().update(host)
     }
 
     private func restoreAppControllerNavigationHighlight(in mainFrameVC: MainFrameViewController) {
-        guard let appID = mainFrameVC.sortedAppList.first?.host?.controllerNavigationHighlightedAppID,
-              !appID.isEmpty else {
-            restoreFirstControllerNavigationItemIfNeeded()
-            return
-        }
-        
-        for (index, app) in mainFrameVC.sortedAppList.enumerated() where app.id == appID {
-            controllerNavigationHighlightItemForControllerNavigator(at: IndexPath(item: index, section: 0))
+        guard mainFrameVC.canApplyAppNavigationHighlight else { return }
+        let apps = mainFrameVC.sortedAppList ?? []
+        guard let firstApp = apps.first else {
+            clearCollectionControllerNavigationHighlight()
             return
         }
 
-        restoreFirstControllerNavigationItemIfNeeded()
+        let appID = firstApp.host?.controllerNavigationHighlightedAppID
+        let index = apps.firstIndex { appID != nil && $0.id == appID } ?? 0
+        let indexPath = IndexPath(item: index, section: 0)
+        controllerNavigationSelectedIndexPath = indexPath
+
+        let collectionView = controllerNavigationCollectionView
+        collectionView.layoutIfNeeded()
+        for cell in collectionView.visibleCells {
+            guard let cellIndexPath = collectionView.indexPath(for: cell) else { continue }
+            mainFrameVC.applyAppNavigationHighlight(to: cell, at: cellIndexPath)
+        }
+        if collectionView.numberOfItems(inSection: 0) > indexPath.item,
+           !collectionView.indexPathsForVisibleItems.contains(indexPath) {
+            collectionView.scrollToItem(at: indexPath, at: [.centeredHorizontally, .centeredVertically], animated: false)
+        }
+#if os(tvOS)
+        mainFrameVC.refreshAppTopShelfNavigationHud()
+#endif
     }
 
     private func restoreFirstControllerNavigationItemIfNeeded() {
@@ -2270,9 +3038,9 @@ extension ControllerCollectionNavigationDelegate {
         currentControllerNavigationIndexPath()
     }
 
-    func controllerNavigationHighlightItemForControllerNavigator(at indexPath: IndexPath) {
+    func controllerNavigationHighlightItemForControllerNavigator(at indexPath: IndexPath, animated: Bool = true) {
         PublicUtils.runOnMain { [weak self] in
-            guard let self else { return }
+            guard let self, !animated || !self.isShowingDeeplinkNavigationHighlight else { return }
 
             let collectionView = self.controllerNavigationCollectionView
             guard indexPath.section < collectionView.numberOfSections,
@@ -2280,6 +3048,14 @@ extension ControllerCollectionNavigationDelegate {
                   indexPath.item < collectionView.numberOfItems(inSection: indexPath.section) else {
                 self.clearCollectionControllerNavigationHighlight()
                 return
+            }
+
+            if let mainFrameVC = self as? MainFrameViewController {
+                guard mainFrameVC.canApplyAppNavigationHighlight,
+                      let apps = mainFrameVC.sortedAppList,
+                      apps.indices.contains(indexPath.item) else { return }
+                let app = apps[indexPath.item]
+                app.host?.controllerNavigationHighlightedAppID = app.id
             }
 
             collectionView.layoutIfNeeded()
@@ -2295,7 +3071,17 @@ extension ControllerCollectionNavigationDelegate {
                 self.applyControllerNavigationHighlight(to: previousCell, highlighted: false)
             }
 
-            collectionView.scrollToItem(at: indexPath, at: [.centeredHorizontally, .centeredVertically], animated: true)
+            collectionView.scrollToItem(at: indexPath, at: [.centeredHorizontally, .centeredVertically], animated: animated)
+            if !animated { collectionView.layoutIfNeeded() }
+            if let mainFrameVC = self as? MainFrameViewController {
+                if let cell = collectionView.cellForItem(at: indexPath) {
+                    mainFrameVC.applyAppNavigationHighlight(to: cell, at: indexPath)
+                }
+#if os(tvOS)
+                mainFrameVC.refreshAppTopShelfNavigationHud()
+#endif
+                return
+            }
             self.applyControllerNavigationHighlightWhenCellIsReady(at: indexPath, generation: highlightGeneration, remainingAttempts: 8)
         }
     }
@@ -2310,6 +3096,7 @@ extension ControllerCollectionNavigationDelegate {
         if let cell = collectionView.cellForItem(at: indexPath) {
             applyControllerNavigationHighlight(to: cell, highlighted: true)
             ControllerNavigator.controllerNavigationHighlightedView = controllerNavigationHighlightTargetView(for: cell)
+            (self as? HostCollectionViewController)?.refreshHostNavigationHudIfActive()
             return
         }
 
@@ -2332,6 +3119,10 @@ extension ControllerCollectionNavigationDelegate {
             self.controllerNavigationHighlightGeneration += 1
             self.controllerNavigationSelectedIndexPath = nil
             ControllerNavigator.controllerNavigationHighlightedView = nil
+            (self as? HostCollectionViewController)?.refreshHostNavigationHudIfActive()
+#if os(tvOS)
+            (self as? MainFrameViewController)?.refreshAppTopShelfNavigationHud()
+#endif
         }
     }
 
@@ -2380,11 +3171,49 @@ extension MainFrameViewController {
     }
 }
 
+@available(iOS 13.0, *)
+extension MainFrameViewController {
+#if os(tvOS)
+    fileprivate func refreshAppTopShelfNavigationHud() {
+        guard ControllerNavigator.uiNavigationDelegate === self,
+              ControllerNavigator.radialMenuView == nil else { return }
+        GamepadNavigationIllustrationHud.updateHud()
+    }
+#endif
+
+    fileprivate var canApplyAppNavigationHighlight: Bool {
+        isInAppView() && viewIfLoaded?.window != nil && !collectionView.isHidden &&
+            (isShowingDeeplinkNavigationHighlight ||
+             (ControllerNavigator.enabled && ControllerUtil.primaryGCController != nil &&
+              ControllerNavigator.uiNavigationDelegate === self))
+    }
+
+    @objc(applyAppNavigationHighlightToCell:atIndexPath:)
+    func applyAppNavigationHighlight(to cell: UICollectionViewCell, at indexPath: IndexPath) {
+        let appView = controllerNavigationContentView(in: cell) as? UIAppView
+        let apps = sortedAppList ?? []
+        let highlighted = canApplyAppNavigationHighlight &&
+            controllerNavigationSelectedIndexPath == indexPath &&
+            apps.indices.contains(indexPath.item) &&
+            appView?.app === apps[indexPath.item]
+        applyControllerNavigationHighlight(to: cell, highlighted: highlighted)
+        if highlighted {
+            ControllerNavigator.controllerNavigationHighlightedView = appView
+        } else if let appView, ControllerNavigator.controllerNavigationHighlightedView === appView {
+            ControllerNavigator.controllerNavigationHighlightedView = nil
+        }
+    }
+}
+
 private var alertControllerNavigationHookInstalledKey: UInt8 = 0
 
 @available(iOS 13.0, *)
 extension UIAlertController: ControllerUINavigationDelegate {
     static func installControllerNavigationDelegateHook() {
+#if os(tvOS)
+        // Install the base lifecycle hook before UIAlertController captures its inherited IMPs.
+        ControllerFocusSinkCoordinator.install()
+#endif
         guard objc_getAssociatedObject(self, &alertControllerNavigationHookInstalledKey) == nil else { return }
         objc_setAssociatedObject(self, &alertControllerNavigationHookInstalledKey, true, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
@@ -2425,12 +3254,19 @@ extension UIAlertController: ControllerUINavigationDelegate {
 
     @objc private func vl_controllerNavigationViewDidAppear(_ animated: Bool) {
         vl_controllerNavigationViewDidAppear(animated)
-        ControllerNavigator.setUINavigationDelegate(self)
+        if self.title != GenericUtils.gamepadOverlayFeatureTipTitle() {
+            ControllerNavigator.setUINavigationDelegate(self)}
+#if os(tvOS)
+        ControllerFocusSinkCoordinator.refresh(for: self)
+#endif
     }
 
     @objc private func vl_controllerNavigationViewDidDisappear(_ animated: Bool) {
         vl_controllerNavigationViewDidDisappear(animated)
         ControllerNavigator.restorePreviousUINavigationDelegate(ifCurrentDelegateIs: self)
+#if os(tvOS)
+        ControllerFocusSinkCoordinator.refresh(for: self)
+#endif
     }
 
     func getNavigationElements() -> [ControllerNavigationElement] {

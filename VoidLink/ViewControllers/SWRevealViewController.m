@@ -30,16 +30,27 @@
 #import <QuartzCore/QuartzCore.h>
 
 #import "SWRevealViewController.h"
+#import "SceneDelegate.h"
 #import "LocalizationHelper.h"
 #import "VoidLink-Swift.h"
 
 
 #pragma mark - StatusBar Helper Function
 
+static NSArray<UIBarButtonItem *> *SWBarButtonItems(UIBarButtonItem *first, UIBarButtonItem *second) {
+    NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray arrayWithCapacity:2];
+    if (first) [items addObject:first];
+    if (second) [items addObject:second];
+    return items;
+}
+
 // computes the required offset adjustment due to the status bar for the passed in view,
 // it will return the statusBar height if view fully overlaps the statusBar, otherwise returns 0.0f
 static CGFloat statusBarAdjustment( UIView* view )
 {
+#if TARGET_OS_TV
+    return 0.0f;
+#else
     CGFloat adjustment = 0.0f;
     UIApplication *app = [UIApplication sharedApplication];
     CGRect viewFrame = [view convertRect:view.bounds toView:[app keyWindow]];
@@ -49,6 +60,7 @@ static CGFloat statusBarAdjustment( UIView* view )
         adjustment = fminf(statusBarFrame.size.width, statusBarFrame.size.height);
 
     return adjustment;
+#endif
 }
 
 
@@ -103,6 +115,7 @@ static CGFloat scaledValue( CGFloat v1, CGFloat min2, CGFloat max2, CGFloat min1
         _frontView = [[UIView alloc] initWithFrame:bounds];
         _frontView.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
         _frontView.userInteractionEnabled = YES;
+        _frontView.backgroundColor = ThemeManager.hostViewBackgroundColor;
 
         [self reloadShadow];
 
@@ -143,6 +156,7 @@ static CGFloat scaledValue( CGFloat v1, CGFloat min2, CGFloat max2, CGFloat min1
 - (void)setupRearNavView {
     // 初始化 rearNavView
     _rearNavView = [[UIView alloc] init];
+    _rearNavView.hidden = YES;
     _safeAreaPadding = [[UIView alloc] init];
     _rearNavView.translatesAutoresizingMaskIntoConstraints = NO;
     _safeAreaPadding.translatesAutoresizingMaskIntoConstraints = NO;
@@ -155,28 +169,29 @@ static CGFloat scaledValue( CGFloat v1, CGFloat min2, CGFloat max2, CGFloat min1
     
     // 设置约束 - 这里只是一个示例，你可以根据需要调整
     
-    [self insertSubview:_rearNavView belowSubview:_frontView];
-    [self insertSubview:_safeAreaPadding belowSubview:_frontView];
-    [NSLayoutConstraint activateConstraints:@[
-        [_safeAreaPadding.bottomAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:0],
-        [_safeAreaPadding.topAnchor constraintEqualToAnchor:self.topAnchor],
-        [_safeAreaPadding.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-        [_safeAreaPadding.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-        // reserve height for navigation bar
-    ]];
-
-    // CGFloat navBarHeight = [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone ? UINavigationBarHeightIPhone : UINavigationBarHeightIPad;
-    CGFloat navBarHeight = GenericUtils.settingsMenuNavigationBarHeight;
-
-    [NSLayoutConstraint activateConstraints:@[
-        [_rearNavView.bottomAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:navBarHeight],
-        [_rearNavView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-        [_rearNavView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-        [_rearNavView.heightAnchor constraintEqualToConstant:navBarHeight]
-        // reserve height for navigation bar
-    ]];
+    if(!PublicUtils.isTVOS) {
+        [self insertSubview:_rearNavView belowSubview:_frontView];
+        [self insertSubview:_safeAreaPadding belowSubview:_frontView];
+        [NSLayoutConstraint activateConstraints:@[
+            [_safeAreaPadding.bottomAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:0],
+            [_safeAreaPadding.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [_safeAreaPadding.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [_safeAreaPadding.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            // reserve height for navigation bar
+        ]];
+        
+        // CGFloat navBarHeight = [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone ? UINavigationBarHeightIPhone : UINavigationBarHeightIPad;
+        CGFloat navBarHeight = GenericUtils.settingsMenuNavigationBarHeight;
+        
+        [NSLayoutConstraint activateConstraints:@[
+            [_rearNavView.bottomAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:navBarHeight],
+            [_rearNavView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [_rearNavView.trailingAnchor constraintEqualToAnchor:_frontView.leadingAnchor],
+            [_rearNavView.heightAnchor constraintEqualToConstant:navBarHeight]
+            // reserve height for navigation bar
+        ]];
+    }
     // [self setupNavigationBar];
-    
 }
 
 - (void)prepareRearViewForPosition:(FrontViewPosition)newPosition
@@ -655,6 +670,16 @@ const int FrontViewPositionNone = 0xff;
 
 #pragma mark - Init
 
+#if TARGET_OS_TV
+- (BOOL)canBecomeFocused {
+    return NO;
+}
+
+- (BOOL)shouldUpdateFocusInContext:(UIFocusUpdateContext *)context {
+    return VoidLinkTvOSShouldUpdateFocus(context, self.view.window);
+}
+#endif
+
 - (id)initWithCoder:(NSCoder *)aDecoder
 {
     self = [super initWithCoder:aDecoder];
@@ -695,7 +720,9 @@ const int FrontViewPositionNone = 0xff;
     
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* currentSettings = [dataMan getSettings];
-    _rearViewRevealWidth = currentSettings.settingsMenuWidth.floatValue; //mark: settingMenuLayout
+    _rearViewRevealWidth = PublicUtils.isTVOS ? 600 : currentSettings.settingsMenuWidth.floatValue;
+    
+    //mark: settingMenuLayout
     //uint32_t test = _rearViewRevealWidth;
     //nil;
     // _rearViewRevealWidth = 373; //temp config for dev
@@ -762,11 +789,11 @@ const int FrontViewPositionNone = 0xff;
     
     // This is what Apple used to tell us to set as the initial frame, which is of course totally irrelevant
     // with view controller containment patterns, let's leave it for the sake of it!
-    // CGRect frame = [[UIScreen mainScreen] applicationFrame];
+    // CGRect frame = [[PublicUtils screenForView:self.viewIfLoaded] applicationFrame];
     
     // On iOS7 the applicationFrame does not return the whole screen. This is possibly a bug.
     // As a workaround we use the screen bounds, this still works on iOS6, any zero based frame would work anyway!
-    CGRect frame = [[UIScreen mainScreen] bounds];
+    CGRect frame = [[PublicUtils screenForView:self.viewIfLoaded] bounds];
 
     // create a custom content view for the controller
     _contentView = [[SWRevealView alloc] initWithFrame:frame controller:self];
@@ -796,32 +823,8 @@ const int FrontViewPositionNone = 0xff;
     [self setupMenuSeparator];
 }
 
-- (bool)isIPhone{
-    return ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone);
-}
-
-- (UIInterfaceOrientationMask)getCurrentOrientation{
-    CGFloat screenHeightInPoints = CGRectGetHeight(self.view.bounds);
-    CGFloat screenWidthInPoints = CGRectGetWidth(self.view.bounds);
-    //lock the orientation accordingly after streaming is started
-    if(screenWidthInPoints > screenHeightInPoints) return UIInterfaceOrientationMaskLandscape;
-    else return UIInterfaceOrientationMaskPortrait|UIInterfaceOrientationMaskPortraitUpsideDown;
-}
-
 - (BOOL)menuExpanded{
     return _frontViewPosition != FrontViewPositionLeft;
-}
-
-// tested on iOS17.
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    
-    DataManager* dataMan = [[DataManager alloc] init];
-    Settings *currentSettings = [dataMan retrieveSettings];
-
-    // NSLog(@"orientation unlocked: %d", currentSettings.unlockDisplayOrientation);
-
-    if(currentSettings.unlockDisplayOrientation) return UIInterfaceOrientationMaskAll;
-    else return [self isIPhone] ? UIInterfaceOrientationMaskLandscape : [self getCurrentOrientation];
 }
 
 - (void)viewDidLayoutSubviews{
@@ -838,11 +841,18 @@ const int FrontViewPositionNone = 0xff;
 }
 
 - (void)updateTheme {
-    _contentView.backgroundColor = ThemeManager.menuBackgroundColor;
+    _contentView.backgroundColor = ThemeManager.hostViewBackgroundColor;
+    _contentView.frontView.backgroundColor = ThemeManager.hostViewBackgroundColor;
     _contentView.rearNavView.backgroundColor = ThemeManager.menuBackgroundColor;
     _contentView.safeAreaPadding.backgroundColor = ThemeManager.menuBackgroundColor;
     _separatorLine.backgroundColor = ThemeManager.separatorColor;
     
+#if TARGET_OS_TV
+    _dockedNavBar.barTintColor = ThemeManager.menuBackgroundColor;
+    _dockedNavBar.titleTextAttributes = @{
+        NSForegroundColorAttributeName: ThemeManager.textColor
+    };
+#else
     if (@available(iOS 13.0, *)) {
         UINavigationBarAppearance *navBarAppearanceStandard = _dockedNavBar.standardAppearance;
         navBarAppearanceStandard.backgroundColor = ThemeManager.menuBackgroundColor;
@@ -854,6 +864,7 @@ const int FrontViewPositionNone = 0xff;
     } else {
         _dockedNavBar.barTintColor = ThemeManager.menuBackgroundColor;
     }
+#endif
 }
 
 - (void)viewDidLoad{
@@ -897,9 +908,12 @@ const int FrontViewPositionNone = 0xff;
     
     _separatorLine.hidden = _frontViewPosition == FrontViewPositionLeft;
     
-    _contentView.rearNavView.hidden = _frontViewPosition == FrontViewPositionLeft;
+    // Show before opening, but keep covering the menu throughout closing.
+    if (_frontViewPosition != FrontViewPositionLeft) {
+        _contentView.rearNavView.hidden = NO;
+    }
     
-    if(_frontViewPosition == FrontViewPositionLeft && currentMenuMode == RemoveSettingItem){
+    if(_frontViewPosition == FrontViewPositionLeft && currentMenuMode == SettingsMenuModeRemoveSettingItem){
         [self doneRemoveSettingItemSelected];
     }
 
@@ -945,13 +959,23 @@ const int FrontViewPositionNone = 0xff;
 
 
 - (void)setupNavigationBar {
+    CGFloat trailingInset = (PublicUtils.isIPhone && PublicUtils.iOS27_1Available) ? 16.0 : 0.0;
+    CGFloat dockedNavBarWidth = _rearViewRevealWidth - trailingInset;
+
     // 创建导航栏
-    if (_dockedNavBar == nil || _rearViewRevealWidth != _dockedNavBar.bounds.size.width) _dockedNavBar = [[UINavigationBar alloc] init];
+    if (_dockedNavBar == nil || dockedNavBarWidth != _dockedNavBar.bounds.size.width) _dockedNavBar = [[UINavigationBar alloc] init];
 
     //_dockedNavBar = [[UINavigationBar alloc] init];
     _dockedNavBar.translatesAutoresizingMaskIntoConstraints = NO;
     _dockedNavBar.userInteractionEnabled = YES;
     
+#if TARGET_OS_TV
+    _dockedNavBar.barTintColor = ThemeManager.menuBackgroundColor;
+    _dockedNavBar.titleTextAttributes = @{
+        NSForegroundColorAttributeName: ThemeManager.textColor
+    };
+    _dockedNavBar.shadowImage = [UIImage new];
+#else
     if (@available(iOS 13.0, *)) {
         UINavigationBarAppearance *navBarAppearanceStandard = [[UINavigationBarAppearance alloc] init];
         [navBarAppearanceStandard configureWithOpaqueBackground]; // 不透明
@@ -970,6 +994,7 @@ const int FrontViewPositionNone = 0xff;
         _dockedNavBar.barTintColor = ThemeManager.menuBackgroundColor;
         _dockedNavBar.shadowImage = [UIImage new]; // remove bottom line for navbar
     }
+#endif
 
     
     // 创建导航项
@@ -994,7 +1019,7 @@ const int FrontViewPositionNone = 0xff;
         [_dockedNavBar.topAnchor constraintEqualToAnchor:_contentView.rearNavView.topAnchor constant:GenericUtils.dockedNavBarTopAnchorOffset],
         [_dockedNavBar.bottomAnchor constraintEqualToAnchor:_contentView.rearNavView.bottomAnchor],
         [_dockedNavBar.leadingAnchor constraintEqualToAnchor:_contentView.rearNavView.leadingAnchor],
-        [_dockedNavBar.widthAnchor constraintEqualToConstant:_rearViewRevealWidth],
+        [_dockedNavBar.widthAnchor constraintEqualToConstant:dockedNavBarWidth],
     ]];
     [self layoutSettingsView];
     // NSLog(@"leak test %f %lu", CACurrentMediaTime(), _contentView.rearNavView.constraints.count);
@@ -1073,7 +1098,9 @@ const int FrontViewPositionNone = 0xff;
         _moreButton.imageInsets = PublicUtils.liquidGlassEnabled ? UIEdgeInsetsMake(0, 0, 0, 0.75) : UIEdgeInsetsMake(20, 0, 0, -10);
         if(PublicUtils.liquidGlassEnabled){
             _moreButton.tintColor = ThemeManager.appPrimaryColor;
+#if !TARGET_OS_TV
             if(@available(iOS 26.0, *)) _moreButton.sharesBackground = false;
+#endif
         }
     } else {
         [_moreButton setTitle:[LocalizationHelper localizedStringForKey:@"Options"]];
@@ -1144,10 +1171,10 @@ const int FrontViewPositionNone = 0xff;
 
         // 创建菜单
         switch ([self getSettingsMenuMode]) {
-            case AllSettings:
+            case SettingsMenuModeAll:
                 menu = [UIMenu menuWithTitle:@"" children:@[[self getFavoriteMenuAction]]];
                 break;
-            case FavoriteSettings:
+            case SettingsMenuModeFavorite:
                 menu = [UIMenu menuWithTitle:@"" children:@[action1, action2]];
                 break;
             default:
@@ -1187,12 +1214,12 @@ const int FrontViewPositionNone = 0xff;
     }];
     
     switch ([self getSettingsMenuMode]) {
-        case AllSettings:
+        case SettingsMenuModeAll:
             [actionSheet addAction:favoritesAction];break;
-        case FavoriteSettings:
+        case SettingsMenuModeFavorite:
             [actionSheet addAction:allSettingsAction];
             [actionSheet addAction:enterRemoveItemsAction];break;
-        case RemoveSettingItem:
+        case SettingsMenuModeRemoveSettingItem:
             [actionSheet addAction:doneRemoveItemsAction];break;
         default:
             break;
@@ -1209,7 +1236,7 @@ const int FrontViewPositionNone = 0xff;
     if ([self.navBarMenuDelegate respondsToSelector:@selector(getSettingsMenuMode)]) {
         return [self.navBarMenuDelegate getSettingsMenuMode];
 
-    } else return AllSettings;
+    } else return SettingsMenuModeAll;
 }
 
 - (void)favoriteSettingSelected {
@@ -1234,11 +1261,11 @@ const int FrontViewPositionNone = 0xff;
 }
 
 - (void)buttonsInStreaming{
-    _navItem.rightBarButtonItems = @[_disconnectButton, _moreButton];
+    _navItem.rightBarButtonItems = SWBarButtonItems(_disconnectButton, _moreButton);
 }
 
 - (void)buttonsNotInStreaming{
-    _navItem.rightBarButtonItems = @[_moreButton];
+    _navItem.rightBarButtonItems = SWBarButtonItems(_moreButton, nil);
 }
 
 - (void)foldRearView{
@@ -1247,9 +1274,9 @@ const int FrontViewPositionNone = 0xff;
 
 - (void)disconnectRemoteSession{
     //先不要运行foldRearView, 以确保在断开时可以捕获 hiddenStacks （在串流中展开时已被设置了setHidden）,执行临时hidden = false,并重新计算heightContraint, 因此可确保substacks发生转移前恢复原有高度。以下切换all/favorite的方法内置了layoutSettingsView方法，该方法会在新的superView根据额外维护的清单隐藏stack，从而避免stack以hidden状态发生superView转移。
-    if([self getSettingsMenuMode] == RemoveSettingItem) [self doneRemoveSettingItemSelected];
-    if([self getSettingsMenuMode] == AllSettings) [self allSettingSelected];
-    if([self getSettingsMenuMode] == FavoriteSettings) [self favoriteSettingSelected];
+    if([self getSettingsMenuMode] == SettingsMenuModeRemoveSettingItem) [self doneRemoveSettingItemSelected];
+    if([self getSettingsMenuMode] == SettingsMenuModeAll) [self allSettingSelected];
+    if([self getSettingsMenuMode] == SettingsMenuModeFavorite) [self favoriteSettingSelected];
     
     // foldRearView此时, 收起时先通过mainFrame委托方法触发setHidden:false(hidden=false, 并更新清单) 再由内部willMoveToPosition运行layoutSettingsView，根据清单执行隐藏, 确保经过setHidden:false的stack可以恢复显示。
     [self foldRearView];
@@ -1620,6 +1647,17 @@ const int FrontViewPositionNone = 0xff;
 
 #pragma mark - Gesture Delegate
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch
+{
+    // Icon touches belong to host settings; don't let a small horizontal drift open the global menu.
+    if (gestureRecognizer == _panGestureRecognizer &&
+        _frontViewPosition == FrontViewPositionLeft && self.mainFrameIsInHostView &&
+        [HostCardView isHostSettingsTouchView:touch.view]) {
+        return NO;
+    }
+    return YES;
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)recognizer
 {
     // only allow gesture if no previous request is in process
@@ -1913,6 +1951,7 @@ const int FrontViewPositionNone = 0xff;
     _primaryViewController = viewController;
 
     // These are derived from the primary view controller
+#if !TARGET_OS_TV
     if (@available(iOS 11.0, *)) {
         [self setNeedsUpdateOfHomeIndicatorAutoHidden];
         [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
@@ -1920,6 +1959,7 @@ const int FrontViewPositionNone = 0xff;
     if (@available(iOS 14.0, *)) {
         [self setNeedsUpdateOfPrefersPointerLocked];
     }
+#endif
 }
 
 - (UIViewController*)childViewControllerForHomeIndicatorAutoHidden
@@ -1949,7 +1989,9 @@ const int FrontViewPositionNone = 0xff;
     void (^animations)(void) = ^(void)
     {
         // Calling this in the animation block causes the status bar to appear/dissapear in sync with our own animation
+#if !TARGET_OS_TV
         [self setNeedsStatusBarAppearanceUpdate];
+#endif
         
         // We call the layoutSubviews method on the contentView view and send a delegate, which will
         // occur inside of an animation block if any animated transition is being performed
@@ -1961,6 +2003,7 @@ const int FrontViewPositionNone = 0xff;
     
     void (^completion)(BOOL) = ^(BOOL finished)
     {
+        self->_contentView.rearNavView.hidden = self->_frontViewPosition == FrontViewPositionLeft;
         rearDeploymentCompletion();
         rightDeploymentCompletion();
         frontDeploymentCompletion();
@@ -2112,8 +2155,10 @@ const int FrontViewPositionNone = 0xff;
     BOOL appear = (_rearViewPosition <= FrontViewPositionLeft || _rearViewPosition == FrontViewPositionNone) && newPosition > FrontViewPositionLeft;
     BOOL disappear = newPosition <= FrontViewPositionLeft && (_rearViewPosition > FrontViewPositionLeft && _rearViewPosition != FrontViewPositionNone);
     
-    if ( appear )
+    if ( appear ) {
         [_contentView prepareRearViewForPosition:newPosition];
+        _contentView.rearNavView.hidden = NO;
+    }
     
     _rearViewPosition = newPosition;
     

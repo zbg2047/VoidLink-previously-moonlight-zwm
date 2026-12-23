@@ -27,6 +27,14 @@ private let refreshCycle: TimeInterval = 1.0
 
 @objcMembers
 final class UIAppView: UIButton {
+    static var defaultSize: CGSize {
+        #if os(tvOS)
+        return CGSize(width: 200, height: 265)
+        #else
+        return CGSize(width: 150, height: 200)
+        #endif
+    }
+
     weak var updateLoopDelegate: AppViewUpdateLoopDelegate?
 
     private static var noImage: UIImage?
@@ -49,11 +57,7 @@ final class UIAppView: UIButton {
             UIAppView.noImage = UIImage(named: "NoAppImage")
         }
 
-        #if os(tvOS)
-        let initialFrame = CGRect(x: 0, y: 0, width: 200, height: 265)
-        #else
-        let initialFrame = CGRect(x: 0, y: 0, width: 150, height: 200)
-        #endif
+        let initialFrame = CGRect(origin: .zero, size: Self.defaultSize)
 
         self.appImage = UIImageView(frame: initialFrame)
 
@@ -133,23 +137,18 @@ final class UIAppView: UIButton {
         appLabel = nil
 
         var noAppImage = false
-        var loadedAppImage: UIImage?
-
-        if let boxArtPath = AppAssetManager.boxArtPath(for: app) {
-            loadedAppImage = UIImage(contentsOfFile: boxArtPath)
-            if let loadedAppImage {
-                artCache.setObject(loadedAppImage, forKey: app)
+        var loadedAppImage = artCache.object(forKey: app) as? UIImage
+        if loadedAppImage == nil {
+            loadedAppImage = AppAssetManager.loadBoxArt(for: app)
+            if let loadedAppImage, let bitmap = loadedAppImage.cgImage {
+                artCache.setObject(loadedAppImage, forKey: app,
+                                   cost: bitmap.bytesPerRow * bitmap.height)
             }
         }
+        appImage.image = UIAppView.noImage
 
         if let loadedAppImage {
-            let isGFE2BlankImage = loadedAppImage.size.width == 130.0 && loadedAppImage.size.height == 180.0
-            let isGFE3BlankImage = loadedAppImage.size.width == 628.0 && loadedAppImage.size.height == 888.0
-            if !isGFE2BlankImage && !isGFE3BlankImage {
-                appImage.image = loadedAppImage
-            } else {
-                noAppImage = true
-            }
+            appImage.image = loadedAppImage
         } else {
             noAppImage = true
         }
@@ -178,9 +177,12 @@ final class UIAppView: UIButton {
 
         let label = UILabel()
         label.backgroundColor = UIColor.black.withAlphaComponent(0.55)
-        label.textColor = UIColor.white
+        label.textColor = .white.withAlphaComponent(UIAppView.appLabelAlpha)
         label.text = app.name == "Steam Big Picture" ? "Steam" : app.name
-        label.font = UIFont.systemFont(ofSize: 15)
+        let baseFont = UIFont.systemFont(ofSize: PublicUtils.isTVOS ? 18 : 15)
+        if let desc = baseFont.fontDescriptor.withDesign(.rounded) {
+            label.font = UIFont(descriptor: desc, size: PublicUtils.isTVOS ? 18 : 15)
+        }
         label.baselineAdjustment = .alignCenters
         label.textAlignment = .center
         label.lineBreakMode = .byTruncatingTail
@@ -200,6 +202,14 @@ final class UIAppView: UIButton {
         }
         addSubview(label)
         #endif
+    }
+    
+    static var appLabelAlpha: CGFloat {
+        return ThemeManager.userInterfaceStyle() == .dark ? (PublicUtils.isTVOS ? 0.97 : 0.8) : 1.0
+    }
+    
+    func updateTheme() {
+        appLabel?.textColor = .white.withAlphaComponent(UIAppView.appLabelAlpha)
     }
 
     @objc private func buttonSelected(_ sender: Any) {
@@ -242,7 +252,7 @@ final class UIAppView: UIButton {
     }
 }
 
-@available(iOS 13.0, *)
+@available(iOS 13.0, tvOS 17.0, *)
 private final class UIAppViewContextMenuDelegate: NSObject, UIContextMenuInteractionDelegate {
     private weak var appView: UIAppView?
 

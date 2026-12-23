@@ -7,6 +7,7 @@
 //
 
 #import "HttpManager.h"
+#import "VoidLink-Swift.h"
 #import "HttpRequest.h"
 #import "CryptoManager.h"
 #import "TemporaryApp.h"
@@ -31,6 +32,8 @@
     
     TemporaryHost *_host; // May be nil
     NSString* _baseHTTPSURL;
+    NSMutableSet<NSURLSessionTask *> *_requestTasks;
+    BOOL _requestsCancelled;
 }
 
 + (NSData*) fixXmlVersion:(NSData*) xmlData {
@@ -47,6 +50,7 @@
 - (id) initWithHost:(TemporaryHost*) host {
     self = [self initWithAddress:host.activeAddress httpsPort:host.httpsPort serverCert:host.serverCert];
     _host = host;
+    self.requiresPinnedServer = host.usesUSBStreamTunnel;
     return self;
 }
 
@@ -70,6 +74,10 @@
     
     _baseHTTPURL = [NSString stringWithFormat:@"http://%@:%u", _urlSafeHostName, port];
     
+#if !TARGET_OS_TV
+    unsigned short mappedHttpsPort = [[EasyTierNetworkManager shared] httpsPortForAddress:hostAddressPortString];
+    if (mappedHttpsPort) httpsPort = mappedHttpsPort;
+#endif
     if (httpsPort) {
         _baseHTTPSURL = [NSString stringWithFormat:@"https://%@:%u", _urlSafeHostName, httpsPort];
     }
@@ -105,7 +113,33 @@
     return YES;
 }
 
+- (NSURLRequest *)newHttpsRequestForPath:(NSString *)path queryItems:(NSArray<NSURLQueryItem *> *)queryItems timeout:(int)timeout {
+    if (![self ensureHttpsUrlPopulated:NO]) {
+        return nil;
+    }
+    NSURLComponents *components = [NSURLComponents componentsWithString:[_baseHTTPSURL stringByAppendingString:path]];
+    components.queryItems = [@[[NSURLQueryItem queryItemWithName:@"uniqueid" value:_uniqueId]] arrayByAddingObjectsFromArray:queryItems];
+    NSString *encoded = [components.percentEncodedQuery stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+    components.percentEncodedQuery = encoded;
+    return [self createRequestFromString:components.string timeout:timeout];
+}
+
+- (void)cancelRequests {
+    NSArray<NSURLSessionTask *> *tasks;
+    @synchronized (self) {
+        _requestsCancelled = YES;
+        tasks = _requestTasks.allObjects;
+    }
+    for (NSURLSessionTask *task in tasks) {
+        [task cancel];
+    }
+}
+
 - (void) executeRequestSynchronously:(HttpRequest*)request {
+    [self executeRequestSynchronously:request deadline:DISPATCH_TIME_FOREVER];
+}
+
+- (void) executeRequestSynchronously:(HttpRequest*)request deadline:(dispatch_time_t)deadline {
     // This is a special case to handle failure of HTTPS port fetching
     if (!request.request) {
         if (request.response) {
@@ -121,9 +155,8 @@
     __block dispatch_semaphore_t requestLock = dispatch_semaphore_create(0);
     
     Log(LOG_D, @"Making Request: %@", request);
-    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
-    [[urlSession dataTaskWithRequest:request.request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
-        
+    void (^completion)(NSData *, NSURLResponse *, NSError *) = ^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
+
         if (error != NULL) {
             Log(LOG_D, @"Connection error: %@", error);
             respError = error;
@@ -140,13 +173,38 @@
                 }
             }
         }
-        
+
         dispatch_semaphore_signal(requestLock);
-    }] resume];
-    
-    dispatch_semaphore_wait(requestLock, DISPATCH_TIME_FOREVER);
+    };
+
+    NSURLSession *urlSession;
+    NSURLSessionDataTask *task;
+    @synchronized (self) {
+        if (_requestsCancelled) {
+            request.response.statusCode = NSURLErrorCancelled;
+            return;
+        }
+        urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
+        task = [urlSession dataTaskWithRequest:request.request completionHandler:completion];
+        if (!_requestTasks) {
+            _requestTasks = [NSMutableSet set];
+        }
+        [_requestTasks addObject:task];
+        [task resume];
+    }
+
+    BOOL timedOut = dispatch_semaphore_wait(requestLock, deadline) != 0;
     [urlSession invalidateAndCancel];
+    @synchronized (self) {
+        [_requestTasks removeObject:task];
+    }
     
+    if (timedOut) {
+        request.response.statusCode = NSURLErrorTimedOut;
+        request.response.statusMessage = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil].localizedDescription;
+        return;
+    }
+
     if (!respError && request.response) {
         [request.response populateWithData:requestResp];
         
@@ -156,7 +214,7 @@
             request.request = request.fallbackRequest;
             request.fallbackError = 0;
             request.fallbackRequest = NULL;
-            [self executeRequestSynchronously:request];
+            [self executeRequestSynchronously:request deadline:deadline];
         }
     }
     else if (respError && [respError code] == NSURLErrorServerCertificateUntrusted) {
@@ -171,7 +229,7 @@
             request.request = request.fallbackRequest;
             request.fallbackError = 0;
             request.fallbackRequest = NULL;
-            [self executeRequestSynchronously:request];
+            [self executeRequestSynchronously:request deadline:deadline];
         }
     }
     else if (respError && request.response) {
@@ -270,7 +328,7 @@
     // indicated by a negative version in the last field.
     int fps = (config.frameRate > 60 && ![config.appVersion containsString:@".-"]) ? 0 : config.frameRate;
     
-    NSString* urlString = [NSString stringWithFormat:@"%@/%@?uniqueid=%@&appid=%@&mode=%dx%dx%d&additionalStates=1&sops=%d&rikey=%@&rikeyid=%d%@&localAudioPlayMode=%d&surroundAudioInfo=%d&remoteControllersBitmap=%d&gcmap=%d&gcpersist=%d%s",
+    NSString* urlString = [NSString stringWithFormat:@"%@/%@?uniqueid=%@&clientname=VoidLink&appid=%@&mode=%dx%dx%d&additionalStates=1&sops=%d&rikey=%@&rikeyid=%d%@&localAudioPlayMode=%d&surroundAudioInfo=%d&remoteControllersBitmap=%d&gcmap=%d&gcpersist=%d%s",
                            _baseHTTPSURL, verb, _uniqueId,
                            config.appID,
                            config.width, config.height, fps,
@@ -282,6 +340,13 @@
                            config.gamepadMask, config.gamepadMask,
                            !config.multiController ? 1 : 0,
                            LiGetLaunchUrlQueryParameters()];
+    NSArray<NSURLQueryItem *> *displayItems = [FoundationSunUtils targetDisplayQueryItemsForConfig:config];
+    if (displayItems.count) {
+        NSURLComponents *displayQuery = [[NSURLComponents alloc] init];
+        displayQuery.queryItems = displayItems;
+        NSString *encoded = [displayQuery.percentEncodedQuery stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+        urlString = [urlString stringByAppendingFormat:@"&%@", encoded];
+    }
     Log(LOG_I, @"Requesting: %@", urlString);
     // This blocks while the app is launching
     return [self createRequestFromString:urlString timeout:LONG_TIMEOUT_SEC];
@@ -296,18 +361,6 @@
     NSLog(@"urlString print: %@", urlString);
     return [self createRequestFromString:urlString timeout:LONG_TIMEOUT_SEC];
 }
-
-- (NSURLRequest*)newBirateRequest:(NSInteger)bitrateKbps forClient:(NSString* )clientName {
-    if (![self ensureHttpsUrlPopulated:NO]) {
-        return nil;
-    }
-    
-    NSString* urlString = [NSString stringWithFormat:@"%@/bitrate?clientname=%@&bitrate=%@&uniqueid=%@", _baseHTTPSURL, clientName, [NSString stringWithFormat:@"%ld", (long)bitrateKbps], _uniqueId];
-
-    NSLog(@"bitrate urlString print: %@", urlString);
-    return [self createRequestFromString:urlString timeout:LONG_TIMEOUT_SEC];
-}
-
 
 - (NSURLRequest*) newAppAssetRequestWithAppId:(NSString *)appId {
     if (![self ensureHttpsUrlPopulated:NO]) {
@@ -363,34 +416,42 @@
     return identityApp;
 }
 
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(self.requiresPinnedServer ? nil : request);
+}
+
 - (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(nonnull void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * __nullable))completionHandler {
     // Allow untrusted server certificates
     if([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust])
     {
-        if (SecTrustGetCertificateCount(challenge.protectionSpace.serverTrust) != 1) {
+        NSURLSessionAuthChallengeDisposition rejectDisposition = self.requiresPinnedServer
+            ? NSURLSessionAuthChallengeCancelAuthenticationChallenge : NSURLSessionAuthChallengePerformDefaultHandling;
+        if (!challenge.protectionSpace.serverTrust || SecTrustGetCertificateCount(challenge.protectionSpace.serverTrust) != 1) {
             Log(LOG_E, @"Server certificate count mismatch");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+            completionHandler(rejectDisposition, NULL);
             return;
         }
         
         SecCertificateRef actualCert = SecTrustGetCertificateAtIndex(challenge.protectionSpace.serverTrust, 0);
         if (actualCert == nil) {
             Log(LOG_E, @"Server certificate parsing error");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+            completionHandler(rejectDisposition, NULL);
             return;
         }
         
         CFDataRef actualCertData = SecCertificateCopyData(actualCert);
         if (actualCertData == nil) {
             Log(LOG_E, @"Server certificate data parsing error");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+            completionHandler(rejectDisposition, NULL);
             return;
         }
         
-        if (!CFEqual(actualCertData, (__bridge CFDataRef)_serverCert)) {
+        if (!_serverCert || !CFEqual(actualCertData, (__bridge CFDataRef)_serverCert)) {
             Log(LOG_E, @"Server certificate mismatch");
             CFRelease(actualCertData);
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+            completionHandler(rejectDisposition, NULL);
             return;
         }
         

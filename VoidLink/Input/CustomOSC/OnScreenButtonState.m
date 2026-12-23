@@ -54,6 +54,7 @@
     [encoder encodeBool:self.isHidden forKey:@"isHidden"];
     [encoder encodeFloat:self.widthFactor forKey:@"widthFactor"];
     [encoder encodeFloat:self.heightFactor forKey:@"heightFactor"];
+    [encoder encodeInteger:self.gamingWidgetStyle forKey:@"gameingWidgetStyle"];
     [encoder encodeFloat:self.componentSizeFactor forKey:@"componentSizeFactor"];
     [encoder encodeFloat:self.sensitivityFactorX forKey:@"sensitivityFactorX"];
     [encoder encodeFloat:self.sensitivityFactorY forKey:@"sensitivityFactorY"];
@@ -96,7 +97,12 @@
         self.alias = [decoder decodeObjectForKey:@"alias"];
         self.widgetType = [decoder decodeIntForKey:@"buttonType"];
         self.sizeReference = [decoder containsValueForKey:@"sizeReference"] ? [decoder decodeIntForKey:@"sizeReference"] : longSide;
-        self.vibrationStyle = [decoder containsValueForKey:@"vibrationStyle"] ? [decoder decodeIntForKey:@"vibrationStyle"] : UIImpactFeedbackStyleLight;
+        self.vibrationStyle = [decoder containsValueForKey:@"vibrationStyle"] ? [decoder decodeIntForKey:@"vibrationStyle"] :
+#if TARGET_OS_TV
+        0;
+#else
+        UIImpactFeedbackStyleLight;
+#endif
         self.mouseButtonAction = [decoder decodeIntForKey:@"mouseButtonAction"];
         self.animatesTransition = [decoder containsValueForKey:@"animatesTransition"] ? [decoder decodeBoolForKey:@"animatesTransition"] : true;
         self.buttonMode = [decoder containsValueForKey:@"slideMode"] ? [decoder decodeIntForKey:@"slideMode"] : 0;
@@ -106,6 +112,9 @@
         self.isHidden = [decoder decodeBoolForKey:@"isHidden"];
         self.widthFactor = [decoder decodeFloatForKey:@"widthFactor"];
         self.heightFactor = [decoder decodeFloatForKey:@"heightFactor"];
+        NSString *styleCommand = [CommandManager.shared extractCmdStringsFrom:self.name ?: @""].firstObject;
+        BOOL isDirectionPad = [@[@"WASDPAD", @"ARROWPAD", @"DPAD"] containsObject:styleCommand ?: @""];
+        self.gamingWidgetStyle = [decoder containsValueForKey:@"gameingWidgetStyle"] ? [decoder decodeIntegerForKey:@"gameingWidgetStyle"] : (isDirectionPad ? GamingWidgetStyleHighlightGrid : GamingWidgetStyleBrokenRing);
         self.componentSizeFactor = [decoder containsValueForKey:@"componentSizeFactor"] ? [decoder decodeFloatForKey:@"componentSizeFactor"] : 1.0;
         self.sensitivityFactorX = [decoder containsValueForKey:@"sensitivityFactorX"] ? [decoder decodeFloatForKey:@"sensitivityFactorX"] : 1.0;
         self.sensitivityFactorY = [decoder containsValueForKey:@"sensitivityFactorY"] ? [decoder decodeFloatForKey:@"sensitivityFactorY"] : 1.0;
@@ -132,6 +141,21 @@
         self.sprintKeyThreshold = [decoder containsValueForKey:@"sprintKeyThreshold"] ? [decoder decodeFloatForKey:@"sprintKeyThreshold"] : 0.6;
         self.walkKeyActionType = [decoder containsValueForKey:@"walkKeyActionType"] ? [decoder decodeIntForKey:@"walkKeyActionType"] : WalkSprintKeyActionTypeHold;
         self.walkKeyThreshold = [decoder containsValueForKey:@"walkKeyThreshold"] ? [decoder decodeFloatForKey:@"walkKeyThreshold"] : 0.08;
+
+        // Legacy joystick archives have no style identifier. Migrate their visual/input
+        // defaults here so every loader receives the same complete broken-ring template.
+        if (![decoder containsValueForKey:@"gameingWidgetStyle"] && self.widgetType == 1 &&
+            ![self.name containsString:@"+"]) {
+            NSString *leadingCommand = [CommandManager.shared extractCmdStringsFrom:self.name ?: @""].firstObject;
+            if (leadingCommand && [CommandManager.displacementBasedStickPads containsObject:leadingCommand]) {
+                GamingWidgetStyleDefaults *defaults = [GamingWidgetStyleDefaults templateForStyle:GamingWidgetStyleBrokenRing];
+                self.gamingWidgetStyle = GamingWidgetStyleBrokenRing;
+                self.sensitivityFactorX = defaults.sensitivityX;
+                self.sensitivityFactorY = defaults.sensitivity;
+                self.backgroundAlpha = defaults.alpha;
+                self.componentSizeFactor = defaults.componentSizeFactor;
+            }
+        }
 
     }
     return self;

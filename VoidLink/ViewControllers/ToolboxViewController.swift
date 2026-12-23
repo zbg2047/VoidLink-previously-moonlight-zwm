@@ -17,7 +17,13 @@ import UIKit
     @objc optional func disconnectAndQuitApp()
 }
 
-@objc public class ToolboxViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewDelegateFlowLayout, UIGestureRecognizerDelegate, WidgetPickerViewControllerDelegate {
+#if os(tvOS)
+private protocol ToolboxWidgetPickerDelegateConformance {}
+#else
+private typealias ToolboxWidgetPickerDelegateConformance = WidgetPickerViewControllerDelegate
+#endif
+
+@objc public class ToolboxViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewDelegateFlowLayout, UIGestureRecognizerDelegate, ToolboxWidgetPickerDelegateConformance {
 
     private enum ToolboxEntry {
         case special(id: String, title: String)
@@ -67,12 +73,14 @@ import UIKit
     private var toolbarButtonConstraints: [NSLayoutConstraint] = []
     private var pendingTransitionSize: CGSize?
 
-    @objc public var specialEntries: NSMutableArray = ["widgetSwitchTool", "widgetLayoutTool", "bringUpSoftKeyboard", "enterPip", "toggleStatsOverlay", "disconnectAndQuitApp"]
+    @objc public var specialEntries: NSMutableArray = ["widgetSwitchTool", "widgetLayoutTool", "bringUpSoftKeyboard", "enterPip", "sendClipboardFiles", "toggleClipboardFileSync", "toggleStatsOverlay", "disconnectAndQuitApp"]
     private let specialEntryAliasDic: [String: String] = [
         "widgetSwitchTool": "=toolboxSwitchProfile",
         "widgetLayoutTool": "=toolboxWidgetLayout",
         "bringUpSoftKeyboard": "=toolboxSoftKeyboard",
         "enterPip": "=enterPiP",
+        "sendClipboardFiles": "Send Files",
+        "toggleClipboardFileSync": "Respond to Host File Copy Requests",
         "toggleStatsOverlay": "=toolboxStatsOverlay",
         "disconnectAndQuitApp": "=toolboxDisconnectQuit"
     ]
@@ -107,6 +115,10 @@ import UIKit
     public override func viewDidLoad() {
         super.viewDidLoad()
 
+        #if os(tvOS)
+        specialEntries.remove("sendClipboardFiles")
+        specialEntries.remove("toggleClipboardFileSync")
+        #endif
         setupViews()
         setupConstraints()
         reloadTableView()
@@ -124,6 +136,7 @@ import UIKit
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        collectionView?.reloadData()
 
         if #available(iOS 13.0, *), ControllerUtil.primaryGCController != nil {
             ControllerNavigator.setUINavigationDelegate(self)
@@ -388,10 +401,14 @@ import UIKit
         #endif
     }
 
+    private func specialTitle(for id: String) -> String {
+        return specialEntryAliasDic[id] ?? id
+    }
+
     private func makeEntries() -> [ToolboxEntry] {
         let specialEntries = specialEntries.compactMap { value -> ToolboxEntry? in
             guard let id = value as? String else { return nil }
-            let title = specialEntryAliasDic[id] ?? id
+            let title = specialTitle(for: id)
             return .special(id: id, title: title)
         }
 
@@ -429,7 +446,7 @@ import UIKit
         let currentOrder = entries.map(\.orderIdentifier)
         let specialEntries = specialEntries.compactMap { value -> ToolboxEntry? in
             guard let id = value as? String else { return nil }
-            let title = specialEntryAliasDic[id] ?? id
+            let title = specialTitle(for: id)
             return .special(id: id, title: title)
         }
         let commandEntries = CommandManager.shared.getAllCommands().enumerated().map {
@@ -506,10 +523,12 @@ import UIKit
         updateToolbarColors()
     }
 
+#if !os(tvOS)
     @available(iOS 13.0, *)
     public func widgetPickerViewController(_ controller: WidgetPickerViewController, didCreateWidget payload: NSDictionary) {
         createEntry(cmdString: payload["cmdString"] as? String, alias: payload["buttonLabel"] as? String)
     }
+#endif
 
     private func createEntry(cmdString: String?, alias: String?) {
         let cmdString = cmdString ?? ""
@@ -541,6 +560,7 @@ import UIKit
     }
 
     @objc private func addButtonTapped() {
+#if !os(tvOS)
         if #available(iOS 13.0, *) {
             let pickerViewController = WidgetPickerViewController()
             pickerViewController.delegate = self
@@ -551,6 +571,7 @@ import UIKit
             pickerViewController.presentOverFullScreen(from: self)
             return
         }
+#endif
 
         let alert = UIAlertController(title: "New Command".localized, message: "Enter a new command and alias".localized, preferredStyle: .alert)
         alert.addTextField { $0.placeholder = "Command".localized }
@@ -593,6 +614,9 @@ import UIKit
             persistEntryOrder()
         }
         isEditingMode.toggle()
+        if isEditingMode && !PublicUtils.isTVOS && GenericUtils.isFirstEditingToolbox() {
+            GenericUtils.handleFirstEditingToolbox(in: self)
+        }
     }
 
     @objc public func reloadTableView() {
@@ -622,7 +646,7 @@ import UIKit
                 title: title.localized,
                 subtitle: specialSubtitle(for: id),
                 symbolName: specialSymbolName(for: id),
-                kind: .special,
+                kind: (id == "sendClipboardFiles" || id == "toggleClipboardFileSync") ? .reorderOnly : .special,
                 selectedForEditing: false,
                 editing: isEditingMode
             )
@@ -829,6 +853,14 @@ import UIKit
             return "Keyboard".localized
         case "enterPip":
             return "PiP".localized
+        case "toggleClipboardFileSync":
+#if !os(tvOS)
+            return (FoundationClipboardUI.fileSyncEnabled ? "clipboardFileCopyEnabledState" : "clipboardFileCopyDisabledState").localized
+#else
+            return "clipboardFileCopyDisabledState".localized
+#endif
+        case "sendClipboardFiles":
+            return "Files".localized
         case "toggleStatsOverlay":
             return "Stats".localized
         case "disconnectAndQuitApp":
@@ -848,6 +880,8 @@ import UIKit
             return "keyboard"
         case "enterPip":
             return "pip.enter"
+        case "toggleClipboardFileSync", "sendClipboardFiles":
+            return "doc.on.clipboard"
         case "toggleStatsOverlay":
             return "chart.bar"
         case "disconnectAndQuitApp":
@@ -863,6 +897,15 @@ import UIKit
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             guard self.pendingSpecialEntryToken == token else { return }
+#if !os(tvOS)
+            if id == "sendClipboardFiles" || id == "toggleClipboardFileSync" {
+                self.dismiss(animated: false) {
+                    if id == "sendClipboardFiles" { FoundationClipboardUI.sendFiles() }
+                    else { FoundationClipboardUI.toggleFileSyncForSession() }
+                }
+                return
+            }
+#endif
             self.dismiss(animated: false)
 
             switch id {
@@ -965,7 +1008,9 @@ extension ToolboxViewController: ControllerCollectionNavigationDelegate {
         elements.append(ControllerNavigationElement(control: ControllerNavigator.radialMenuButtonPosition == .left ? .dpadRight : .a, action: "doublePressPinExecute"))
         elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .y, action: "holdToReorder"))
         elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadUp : .y, action: "doublePressToDelete"))
-        elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadLeft : .x, action: "addEntry"))
+        if !PublicUtils.isTVOS {
+            elements.append(ControllerNavigationElement(control:ControllerNavigator.radialMenuButtonPosition == .left ? .dpadLeft : .x, action: "addEntry"))
+        }
         elements.append(ControllerNavigationElement(control: ControllerNavigator.radialMenuButtonPosition == .left ? .dpadDown : .b, action: "exit"))
         return elements
     }
@@ -1371,6 +1416,7 @@ extension ToolboxViewController: ControllerCollectionNavigationDelegate {
 private final class ToolboxCardCell: UICollectionViewCell, ControllerNavigationHighlightTargetProviding {
     enum Kind {
         case special
+        case reorderOnly // Fixed clipboard entry: movable without deletion selection.
         case command
     }
 
@@ -1441,7 +1487,7 @@ private final class ToolboxCardCell: UICollectionViewCell, ControllerNavigationH
 
     func applyTheme() {
         let darkMode = traitCollection.userInterfaceStyle == .dark
-        let special = kind == .special
+        let special = kind != .command
 
         if selectedForEditing {
             contentView.backgroundColor = UIColor.systemOrange.withAlphaComponent(darkMode ? 0.34 : 0.24)
@@ -1472,7 +1518,7 @@ private final class ToolboxCardCell: UICollectionViewCell, ControllerNavigationH
     }
 
     func controllerNavigationHighlightDidApply() {
-        guard kind == .special else { return }
+        guard kind != .command else { return }
         contentView.layer.borderWidth = 0
         contentView.layer.borderColor = nil
     }

@@ -20,8 +20,37 @@ protocol HostCardActionDelegate: NSObjectProtocol {
     func pairButtonTapped(for host: TemporaryHost)
     @objc(hostCardLongPressed:view:)
     func hostCardLongPressed(_ host: TemporaryHost, view: UIView)
-    @objc(isStreaming)
-    func isStreaming() -> Bool
+}
+
+@available(iOS 13.0, *)
+enum HostCardNavigationAction: String, CaseIterable {
+    case applications
+    case launch
+    case pair = "Pair"
+    case wake = "Wake PC"
+    case hostSettings = "Host Settings"
+#if os(tvOS)
+    case addToTopShelf = "Add to Top Shelf"
+    case removeFromTopShelf = "Remove from Top Shelf"
+#endif
+
+    var element: ControllerNavigationElement {
+        let isLeft = ControllerNavigator.radialMenuButtonPosition == .left
+        let control: ControllerElement
+        switch self {
+        case .applications:
+            control = isLeft ? .dpadRight : .a
+        case .launch, .pair, .wake:
+            control = isLeft ? .dpadUp : .x
+        case .hostSettings:
+            control = isLeft ? .dpadDown : .y
+#if os(tvOS)
+        case .addToTopShelf, .removeFromTopShelf:
+            control = isLeft ? .dpadLeft : .b
+#endif
+        }
+        return ControllerNavigationElement(control: control, action: rawValue)
+    }
 }
 
 @objcMembers
@@ -40,12 +69,37 @@ class HostCardView: UIView {
     private var pairButton: UIButton!
     private var wakeupButton: UIButton!
     private var transparentButton: UIButton!
+    private var hostSettingButton: UIButton!
+
+    // Geometry stays with the card; presentation and first-touch handling live in the guide.
+    @nonobjc var onboardingFocusRegions: [[CGRect]] {
+        layoutIfNeeded()
+        let upperRight = CGRect(x: iconBackgroundView.frame.maxX + 4 * sizeFactor,
+                                y: transparentButton.frame.minY,
+                                width: bounds.maxX - iconBackgroundView.frame.maxX - 4 * sizeFactor,
+                                height: transparentButton.frame.height)
+        return [[iconBackgroundView.frame], [appButton.frame, upperRight],
+                [launchButton.frame], [statusIcon.frame]]
+    }
+
+    @objc(isHostSettingsTouchView:)
+    static func isHostSettingsTouchView(_ view: UIView?) -> Bool {
+        guard let view else { return false }
+        var ancestor: UIView? = view
+        while let candidate = ancestor {
+            if let card = candidate as? HostCardView, let button = card.hostSettingButton {
+                return view.isDescendant(of: button)
+            }
+            ancestor = candidate.superview
+        }
+        return false
+    }
     private var widthConstraint: NSLayoutConstraint!
     private var heightConstraint: NSLayoutConstraint!
     private var separatorLine: UIView!
     private var cardContentpadding: CGFloat = 0
 
-    private var host: TemporaryHost?
+    private(set) var host: TemporaryHost?
     private var hostSpinner: UIActivityIndicatorView!
     private var lockIconView: UIImageView!
     private var computerIconMonitorCenterYOffset: CGFloat = 0
@@ -53,11 +107,9 @@ class HostCardView: UIView {
     private var buttonLabelFontSize: CGFloat = 0
     private var iconAndButtonSpacing: CGFloat = 0
     private var defaultBlue: UIColor = ThemeManager.appPrimaryColor
-    private var defaultGreen: UIColor = UIColor(red: 52 / 255, green: 199 / 255, blue: 89 / 255, alpha: 1)
     private var backgroundLayer: CAGradientLayer!
     private var longPressFired = false
 
-    private static let refreshCycle: TimeInterval = 2
     private let stateUnknown = State(rawValue: 0)!
     private let stateOffline = State(rawValue: 1)!
     private let stateOnline = State(rawValue: 2)!
@@ -71,6 +123,9 @@ class HostCardView: UIView {
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         setupUI()
+#if !os(tvOS)
+        HostCardOnboarding.install(on: self)
+#endif
     }
 
     @objc(initWithHost:)
@@ -93,17 +148,89 @@ class HostCardView: UIView {
         iconAndButtonSpacing = 37 * sizeFactor
         buttonHeight = 39 * sizeFactor
         defaultBlue = ThemeManager.appPrimaryColor
-        defaultGreen = UIColor(red: 52 / 255, green: 199 / 255, blue: 89 / 255, alpha: 1)
 
         let longPressRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(hostCardLongPressed(_:)))
         addGestureRecognizer(longPressRecognizer)
 
         createBackgroundLayer()
         setupUI()
+#if !os(tvOS)
+        HostCardOnboarding.install(on: self)
+#endif
     }
 
     private func isIPhone() -> Bool {
         UIDevice.current.userInterfaceIdiom == .phone
+    }
+
+    private var hasValidWakeAddress: Bool {
+        guard let mac = host?.mac else { return false }
+        return !mac.isEmpty && mac != "00:00:00:00:00:00"
+    }
+
+    @available(iOS 13.0, *)
+    func getNavElements() -> [ControllerNavigationElement] {
+        guard let host else { return [] }
+        let isPaired = host.pairState == pairStatePaired
+        var actions: [HostCardNavigationAction] = []
+        if host.state == .online, isPaired {
+            actions.append(.applications)
+        }
+#if os(tvOS)
+        if DeeplinkCoordinator.isOnTopShelf(host: host, app: nil) {
+            actions.append(.removeFromTopShelf)
+        } else if isPaired, host.uuid.count >= 8 {
+            actions.append(.addToTopShelf)
+        }
+#endif
+        switch host.state {
+        case .online:
+            actions.append(isPaired ? .launch : .pair)
+        case .offline where hasValidWakeAddress:
+            actions.append(.wake)
+        default:
+            break
+        }
+        actions.append(.hostSettings)
+        return actions.map(\.element)
+    }
+
+    @available(iOS 13.0, *)
+    func performNavigationAction(for control: ControllerElement) {
+        guard parentViewController?.hasNoPresentedVC == true,
+              let element = getNavElements().first(where: { $0.control == control }),
+              let action = HostCardNavigationAction(rawValue: element.action) else { return }
+        longPressFired = false
+        switch action {
+        case .applications: appButtonTapped()
+        case .launch: launchButtonTapped()
+        case .pair: pairButtonTapped()
+        case .wake: wakeupButtonTapped()
+        case .hostSettings:
+            hostSettingButtonTapped()
+#if os(tvOS)
+        case .addToTopShelf, .removeFromTopShelf:
+            if let host, let presenter = delegate as? MainFrameViewController {
+                DeeplinkCoordinator.toggleTopShelf(host: host, app: nil, presenter: presenter)
+            }
+#endif
+        }
+    }
+
+    @objc private func hostSettingButtonTapped() {
+        guard parentViewController?.hasNoPresentedVC == true else { return }
+        if longPressFired {
+            longPressFired = false
+            return
+        }
+        if #available(iOS 14.0, tvOS 14.0, *), let host, let presenter = parentViewController {
+            HostSettingsSwiftUI.present(
+                for: host,
+                address: host.activeAddress,
+                from: presenter,
+                after: nil
+            )
+        }
     }
 
     @objc func appButtonTapped() {
@@ -163,6 +290,13 @@ class HostCardView: UIView {
     }
 
     @objc func hostCardLongPressed(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
+            // Keep suppressing actions from this gesture until its event has finished dispatching.
+            DispatchQueue.main.async { [weak self] in
+                self?.longPressFired = false
+            }
+            return
+        }
         guard gesture.state == .began, let host else { return }
         longPressFired = true
         if let delegate {
@@ -244,7 +378,8 @@ class HostCardView: UIView {
             hostSpinner.centerXAnchor.constraint(equalTo: iconBackgroundView.centerXAnchor),
             hostSpinner.centerYAnchor.constraint(equalTo: iconBackgroundView.centerYAnchor, constant: oldIOS ? -5.5 * sizeFactor : computerIconMonitorCenterYOffset),
         ])
-        hostSpinner.transform = CGAffineTransform(scaleX: sizeFactor, y: sizeFactor)
+        let spinnerSizeFactor = sizeFactor * (PublicUtils.isTVOS ? 0.5 : 1)
+        hostSpinner.transform = CGAffineTransform(scaleX: spinnerSizeFactor, y: spinnerSizeFactor)
         hostSpinner.stopAnimating()
 
         lockIconView = UIImageView()
@@ -281,7 +416,7 @@ class HostCardView: UIView {
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.text = LocalizationHelper.localizedString(forKey: "Online")
         statusLabel.font = .systemFont(ofSize: 14 * sizeFactor, weight: .medium)
-        statusLabel.textColor = defaultGreen
+        statusLabel.textColor = ThemeManager.appGreenColor
 
         statusIcon = UIImageView(frame: CGRect(x: 0, y: 0, width: 16 * sizeFactor, height: 16 * sizeFactor))
         statusIcon.contentMode = .scaleAspectFit
@@ -296,8 +431,17 @@ class HostCardView: UIView {
             statusIcon.leadingAnchor.constraint(equalTo: hostNameLabel.leadingAnchor),
             statusIcon.widthAnchor.constraint(equalToConstant: 16 * sizeFactor),
         ])
+// #if os(tvOS)
+        // statusIcon.heightAnchor.constraint(equalToConstant: 16 * sizeFactor*0.9095).isActive = true
+// #endif
+        
+#if !os(tvOS)
+        let defaultButtonType: UIButton.ButtonType = .system
+#else
+        let defaultButtonType: UIButton.ButtonType = .custom
+#endif
 
-        appButton = UIButton(type: .system)
+        appButton = UIButton(type: defaultButtonType)
         appButton.translatesAutoresizingMaskIntoConstraints = false
         appButton.frame = CGRect(x: 20, y: 200, width: 150, height: buttonHeight)
         appButton.setTitle(LocalizationHelper.localizedString(forKey: "Applications"), for: .normal)
@@ -312,7 +456,7 @@ class HostCardView: UIView {
             appButton.heightAnchor.constraint(equalToConstant: buttonHeight),
         ])
 
-        launchButton = UIButton(type: .system)
+        launchButton = UIButton(type: defaultButtonType)
         launchButton.translatesAutoresizingMaskIntoConstraints = false
         launchButton.frame = CGRect(x: 0, y: 0, width: 150, height: 50)
         launchButton.backgroundColor = defaultBlue
@@ -337,7 +481,7 @@ class HostCardView: UIView {
             launchButton.heightAnchor.constraint(equalToConstant: buttonHeight),
         ])
 
-        pairButton = UIButton(type: .system)
+        pairButton = UIButton(type: defaultButtonType)
         pairButton.translatesAutoresizingMaskIntoConstraints = false
         pairButton.frame = CGRect(x: 0, y: 0, width: 150, height: 50)
         pairButton.backgroundColor = ThemeManager.textTintColorWithAlpha
@@ -363,7 +507,7 @@ class HostCardView: UIView {
             pairButton.heightAnchor.constraint(equalToConstant: buttonHeight),
         ])
 
-        wakeupButton = UIButton(type: .system)
+        wakeupButton = UIButton(type: defaultButtonType)
         wakeupButton.translatesAutoresizingMaskIntoConstraints = false
         wakeupButton.frame = CGRect(x: 0, y: 0, width: 150, height: 50)
         wakeupButton.backgroundColor = ThemeManager.textTintColorWithAlpha
@@ -391,7 +535,7 @@ class HostCardView: UIView {
             separatorLine.leadingAnchor.constraint(equalTo: leadingAnchor, constant: cardContentpadding),
             separatorLine.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -cardContentpadding),
             separatorLine.centerYAnchor.constraint(equalTo: iconBackgroundView.bottomAnchor, constant: iconAndButtonSpacing / 2),
-            separatorLine.heightAnchor.constraint(equalToConstant: 1 / UIScreen.main.scale),
+            separatorLine.heightAnchor.constraint(equalToConstant: 1 / PublicUtils.screen(for: self).scale),
         ])
 
         transparentButton = UIButton(type: .custom)
@@ -408,10 +552,27 @@ class HostCardView: UIView {
             transparentButton.bottomAnchor.constraint(equalTo: separatorLine.topAnchor),
         ])
 
+        // Added last so icon taps reach settings before the larger applications button.
+        hostSettingButton = UIButton(type: .custom)
+        hostSettingButton.translatesAutoresizingMaskIntoConstraints = false
+        hostSettingButton.backgroundColor = .clear
+        hostSettingButton.addTarget(self, action: #selector(hostSettingButtonTapped), for: .primaryActionTriggered)
+        addSubview(hostSettingButton)
+        NSLayoutConstraint.activate([
+            hostSettingButton.leadingAnchor.constraint(equalTo: iconBackgroundView.leadingAnchor),
+            hostSettingButton.trailingAnchor.constraint(equalTo: iconBackgroundView.trailingAnchor),
+            hostSettingButton.topAnchor.constraint(equalTo: iconBackgroundView.topAnchor),
+            hostSettingButton.bottomAnchor.constraint(equalTo: iconBackgroundView.bottomAnchor),
+        ])
+
         widthConstraint.constant = cardContentpadding * 2 + appButtonWidth + 15 * sizeFactor + launchButtonWidth
         heightConstraint.constant = cardContentpadding * 2 + iconBackgroundView.frame.size.height + iconAndButtonSpacing + buttonHeight + 1
         size = CGSize(width: widthConstraint.constant, height: heightConstraint.constant)
 
+#if !os(tvOS)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshTransportStatus),
+            name: Notification.Name(EasyTierNetworkManager.changedNotification), object: nil)
+#endif
         updateTheme()
     }
 
@@ -442,7 +603,6 @@ class HostCardView: UIView {
         super.layoutSubviews()
         backgroundLayer.bounds = bounds.insetBy(dx: -0.5 * bounds.size.width, dy: -0.5 * bounds.size.height)
         backgroundLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
-        updateContents(for: host)
     }
 
     func tintAdjustmentModeDidChange() {
@@ -457,14 +617,13 @@ class HostCardView: UIView {
 
         backgroundLayer?.isHidden = false
         updateBackgroundLayerTheme()
-        updateContents(for: host)
+        refreshHostContents()
     }
 
-    override func didMoveToSuperview() {
-        if superview != nil && host != nil {
-            NSLog("start update loop")
-            updateLoop()
-        }
+    func refreshHostContents(for changedHost: TemporaryHost) {
+        guard let host, host === changedHost || host.uuid == changedHost.uuid else { return }
+        self.host = changedHost
+        refreshHostContents()
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -474,33 +633,47 @@ class HostCardView: UIView {
         ThemeManager.userInterfaceStyle() == .dark
     }
 
-    @objc func updateLoop() {
-        if superview == nil || delegate?.isStreaming() == true {
-            return
+    // ET path changes independently of Sunshine discovery (relay -> direct).
+    // Notifications arrive on the main queue; only the status text needs updating.
+    @objc private func refreshTransportStatus() {
+        guard let host, host.state == stateOnline else { return }
+        var text = LocalizationHelper.localizedString(forKey: "Online")
+#if !os(tvOS)
+        if !host.usesUSBStreamTunnel {
+            switch EasyTierNetworkManager.shared.path(forAddress: host.activeAddress) {
+            case .direct?:
+                if let transport = EasyTierNetworkManager.shared.directTransport(forAddress: host.activeAddress) {
+                    text = "P2P \(transport)"
+                } else { text = "P2P" }
+            case .relayed?: text = "hostRelayedStatus".localized
+            default: break
+            }
         }
-
-        DispatchQueue.main.asyncAfter(deadline: .now()+0.36) { [weak self] in
-            self?.updateContents(for: self?.host)
-        }
-        
-        perform(#selector(updateLoop), with: self, afterDelay: Self.refreshCycle)
+#endif
+        statusLabel.text = text
     }
 
-    private func updateContents(for host: TemporaryHost?) {
+    func refreshHostContents() {
         guard let host else { return }
 
         hostNameLabel.text = host.name
         backgroundLayer.isHidden = !(host.state == stateOnline && host.pairState == pairStatePaired)
 
         let hostPaired = host.pairState == pairStatePaired
-        let hasValidMac = host.mac != nil && host.mac != "00:00:00:00:00:00"
+        let hasValidMac = hasValidWakeAddress
 
         switch host.state {
         case stateOnline:
             hostSpinner.stopAnimating()
-            statusLabel.textColor = defaultGreen
-            statusLabel.text = LocalizationHelper.localizedString(forKey: "Online")
-            statusIcon.image = UIImage(named: "wifi_green")?.withRenderingMode(.alwaysOriginal)
+            statusLabel.textColor = ThemeManager.appGreenColor
+            refreshTransportStatus()
+            if host.isFs {
+                statusIcon.image = UIImage(named: "light.beacon.max")?.withRenderingMode(.alwaysOriginal)
+                statusIcon.heightAnchor.constraint(equalToConstant: 16 * sizeFactor*0.9095).isActive = true
+            } else {
+                statusIcon.image = UIImage(named: "wifi_green")?.withRenderingMode(.alwaysOriginal)
+                statusIcon.heightAnchor.constraint(equalToConstant: 16 * sizeFactor*0.98).isActive = true
+            }
             statusIcon.isHidden = false
             appButton.titleLabel?.font = .systemFont(ofSize: buttonLabelFontSize)
             if host.pairState == pairStatePaired {
@@ -545,6 +718,7 @@ class HostCardView: UIView {
             } else {
                 statusIcon.isHidden = true
             }
+            statusIcon.heightAnchor.constraint(equalToConstant: 16 * sizeFactor).isActive = true
 
             hostIconView.tintColor = ThemeManager.lowProfileGray
             lockIconView.tintColor = ThemeManager.lowProfileGray

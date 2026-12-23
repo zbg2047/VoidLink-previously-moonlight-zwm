@@ -58,17 +58,22 @@ final class GameSirG8MFiRumbler: NSObject, StreamDelegate {
     }
 
     func canHandleController(_ controller: GCController) -> Bool {
-        return isTargetController(controller) && connectedAccessory() != nil
+        return GameSirG8MFiRumbler.isTargetController(controller) && connectedAccessory() != nil
     }
 
-    func isTargetController(_ controller: GCController) -> Bool {
+    static func isTargetController(_ controller: GCController) -> Bool {
         guard let vendorName = controller.vendorName, !vendorName.isEmpty else {
             return false
         }
 
+        let protocols = Bundle.main.object(
+            forInfoDictionaryKey: "UISupportedExternalAccessoryProtocols"
+        ) as? [String] ?? []
+        
         return vendorName.range(of: Self.gameSirManufacturer, options: [.caseInsensitive, .diacriticInsensitive]) != nil &&
             vendorName.range(of: "G8+", options: [.caseInsensitive, .diacriticInsensitive]) != nil &&
-            vendorName.range(of: "MFi", options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            vendorName.range(of: "MFi", options: [.caseInsensitive, .diacriticInsensitive]) != nil &&
+            protocols.contains(Self.gameSirG8MFiProtocol)
     }
 
     @objc(setLowFrequencyMotor:highFrequencyMotor:)

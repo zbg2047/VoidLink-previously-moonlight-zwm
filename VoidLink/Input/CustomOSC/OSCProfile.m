@@ -14,6 +14,16 @@
 
 @implementation OSCProfile
 
+- (instancetype)init {
+    if ((self = [super init])) {
+        _layoutOrientation = OSCLayoutOrientationUnspecified;
+        _secondaryButtonStatesEncoded = [NSMutableArray new];
+        _secondaryUnfoldedExclusiveFolderSequence = -1;
+        _secondaryPostExclusiveUnfoldedSequences = [NSSet set];
+    }
+    return self;
+}
+
 - (id) initWithName:(NSString*)name buttonStates:(NSMutableArray*)buttonStates isSelected:(BOOL)isSelected {
     if ((self = [self init])) {
         self.name = name;
@@ -30,7 +40,18 @@
 
 - (void) encodeWithCoder:(NSCoder*)encoder {
     [encoder encodeObject:self.name forKey:@"name"];
+    [encoder encodeBool:self.embedWithDefaultLayout forKey:@"embedWithDefaultLayout"];
+    // Folder-state saves must not turn a legacy layout's unknown direction into landscape.
+    if (self.layoutOrientation != OSCLayoutOrientationUnspecified) {
+        [encoder encodeInteger:self.layoutOrientation forKey:@"layoutOrientation"];
+    }
     [encoder encodeObject:self.buttonStatesEncoded forKey:@"buttonStates"];
+    [encoder encodeBool:self.hasSecondaryLayout forKey:@"hasSecondaryLayout"];
+    if (self.hasSecondaryLayout) {
+        [encoder encodeObject:self.secondaryButtonStatesEncoded forKey:@"secondaryButtonStates"];
+        [encoder encodeInt32:self.secondaryUnfoldedExclusiveFolderSequence forKey:@"secondaryUnfoldedExclusiveFolderSequence"];
+        [encoder encodeObject:self.secondaryPostExclusiveUnfoldedSequences forKey:@"secondaryPostExclusiveUnfoldedSequences"];
+    }
     [encoder encodeInt32:self.unfoldedExclusiveFolderSequence forKey:@"unfoldedExclusiveFolderSequence"];
     [encoder encodeObject:self.postExclusiveUnfoldedSequences forKey:@"postExclusiveUnfoldedSequences"];
     [encoder encodeBool:self.isSelected forKey:@"isSelected"];
@@ -71,6 +92,7 @@
     [encoder encodeObject:self.brushShortcut forKey:@"brushShortcut"];
     [encoder encodeObject:self.eraserShortcut forKey:@"eraserShortcut"];
     [encoder encodeBool:self.squeezeShorcutEnabled forKey:@"squeezeShorcutEnabled"];
+    [encoder encodeBool:self.reverseBarrelRoll forKey:@"reverseBarrelRoll"];
     [encoder encodeObject:self.squeezeStartShortcut forKey:@"squeezeStartShortcut"];
     [encoder encodeObject:self.squeezeEndShortcut forKey:@"squeezeEndShortcut"];
     [encoder encodeBool:self.pencilPausesNativeTouch forKey:@"pencilPausesNativeTouch"];
@@ -94,6 +116,21 @@
                     [NSData class],
                     nil]
                                        forKey:@"buttonStates"];
+        NSInteger direction = [decoder containsValueForKey:@"layoutOrientation"]
+            ? [decoder decodeIntegerForKey:@"layoutOrientation"] : OSCLayoutOrientationUnspecified;
+        self.layoutOrientation = direction == OSCLayoutOrientationLandscape || direction == OSCLayoutOrientationPortrait
+            ? direction : OSCLayoutOrientationUnspecified;
+        self.embedWithDefaultLayout = [decoder decodeBoolForKey:@"embedWithDefaultLayout"];
+        self.hasSecondaryLayout = [decoder containsValueForKey:@"hasSecondaryLayout"] && [decoder decodeBoolForKey:@"hasSecondaryLayout"] && [decoder containsValueForKey:@"secondaryButtonStates"];
+        self.secondaryButtonStatesEncoded = self.hasSecondaryLayout
+            ? [[decoder decodeObjectOfClasses:[NSSet setWithObjects:NSArray.class, NSMutableArray.class, NSData.class, nil]
+                                       forKey:@"secondaryButtonStates"] mutableCopy] : [NSMutableArray new];
+        if (!self.secondaryButtonStatesEncoded) self.secondaryButtonStatesEncoded = [NSMutableArray new];
+        self.secondaryUnfoldedExclusiveFolderSequence = [decoder containsValueForKey:@"secondaryUnfoldedExclusiveFolderSequence"]
+            ? [decoder decodeInt32ForKey:@"secondaryUnfoldedExclusiveFolderSequence"] : -1;
+        self.secondaryPostExclusiveUnfoldedSequences = [decoder containsValueForKey:@"secondaryPostExclusiveUnfoldedSequences"]
+            ? ([decoder decodeObjectOfClasses:[NSSet setWithObjects:NSSet.class, NSMutableSet.class, NSNumber.class, nil]
+                                      forKey:@"secondaryPostExclusiveUnfoldedSequences"] ?: [NSSet set]) : [NSSet set];
         self.unfoldedExclusiveFolderSequence = [decoder containsValueForKey:@"unfoldedExclusiveFolderSequence"] ? [decoder decodeInt32ForKey:@"unfoldedExclusiveFolderSequence"] : -1;
         self.postExclusiveUnfoldedSequences = [decoder containsValueForKey:@"postExclusiveUnfoldedSequences"] ?
             [decoder decodeObjectOfClasses:
@@ -120,13 +157,13 @@
         self.gyroToStickMinOffset = [decoder containsValueForKey:@"gyroToStickMinOffset"] ? [decoder decodeDoubleForKey:@"gyroToStickMinOffset"] : 0;
         self.physicalLeftStickMinOffset = [decoder containsValueForKey:@"physicalLeftStickMinOffset"] ? [decoder decodeDoubleForKey:@"physicalLeftStickMinOffset"] : 0;
         self.physicalRightStickMinOffset = [decoder containsValueForKey:@"physicalRightStickMinOffset"] ? [decoder decodeDoubleForKey:@"physicalRightStickMinOffset"] : 0;
-        self.controllerGyroSwitchMode = [decoder containsValueForKey:@"controllerGyroSwitchMode"] ? [decoder decodeIntForKey:@"controllerGyroSwitchMode"] : ControllerGyroSwitchDisabled;
+        self.controllerGyroSwitchMode = [decoder containsValueForKey:@"controllerGyroSwitchMode"] ? [decoder decodeIntForKey:@"controllerGyroSwitchMode"] : ControllerGyroSwitchModeDisabled;
         self.reverseGyroHoldButton = [decoder containsValueForKey:@"reverseGyroHoldButton"] ? [decoder decodeBoolForKey:@"reverseGyroHoldButton"] : false;
         self.controllerGyroSwitchHold = [decoder containsValueForKey:@"controllerGyroSwitchHold"] ? [decoder decodeIntForKey:@"controllerGyroSwitchHold"] : ControllerElementNull;
         self.controllerGyroSwitchToggle = [decoder containsValueForKey:@"controllerGyroSwitchToggle"] ? [decoder decodeIntForKey:@"controllerGyroSwitchToggle"] : ControllerElementNull;
         
-        self.touchMode = [decoder containsValueForKey:@"touchMode"] ? [decoder decodeIntForKey:@"touchMode"] : NativeTouch;
-        if(self.touchMode == NativeTouchOnly) self.touchMode = NativeTouch;
+        self.touchMode = [decoder containsValueForKey:@"touchMode"] ? [decoder decodeIntForKey:@"touchMode"] : TouchModeNative;
+        if(self.touchMode == TouchModeNativeOnly) self.touchMode = TouchModeNative;
         
         self.pointerVelocityModeDivider = [decoder containsValueForKey:@"pointerVelocityModeDivider"] ? [decoder decodeFloatForKey:@"pointerVelocityModeDivider"] : 0.5;
         self.touchPointerVelocityFactor = [decoder containsValueForKey:@"touchPointerVelocityFactor"] ? [decoder decodeFloatForKey:@"touchPointerVelocityFactor"] : 1.0;
@@ -201,6 +238,7 @@
                                        forKey:@"squeezeEndShortcut"]
         : @"";
 
+        self.reverseBarrelRoll = [decoder containsValueForKey:@"reverseBarrelRoll"] ? [decoder decodeBoolForKey:@"reverseBarrelRoll"] : false;
         self.pencilPausesNativeTouch = [decoder containsValueForKey:@"pencilPausesNativeTouch"] ? [decoder decodeBoolForKey:@"pencilPausesNativeTouch"] : false;
         self.disablePencilSlideGestures = [decoder containsValueForKey:@"disablePencilSlideGestures"] ? [decoder decodeBoolForKey:@"disablePencilSlideGestures"] : false;
         self.pencilAndHoverMode = [decoder containsValueForKey:@"pencilHoverMode"] ? [decoder decodeInt64ForKey:@"pencilHoverMode"] : pencilOnly;
@@ -212,9 +250,15 @@
 - (nonnull id)mutableCopyWithZone:(nullable NSZone *)zone {
     OSCProfile *copy = [[[self class] allocWithZone:zone] init];
     copy.name = [self.name mutableCopy]; // NSString → NSMutableString
+    copy.layoutOrientation = self.layoutOrientation;
+    copy.embedWithDefaultLayout = self.embedWithDefaultLayout;
     copy.buttonStatesEncoded = [[NSMutableArray alloc] initWithArray:self.buttonStatesEncoded copyItems:YES];
     copy.unfoldedExclusiveFolderSequence = self.unfoldedExclusiveFolderSequence;
     copy.postExclusiveUnfoldedSequences = [self.postExclusiveUnfoldedSequences copy];
+    copy.hasSecondaryLayout = self.hasSecondaryLayout;
+    copy.secondaryButtonStatesEncoded = [[NSMutableArray alloc] initWithArray:self.secondaryButtonStatesEncoded copyItems:YES];
+    copy.secondaryUnfoldedExclusiveFolderSequence = self.secondaryUnfoldedExclusiveFolderSequence;
+    copy.secondaryPostExclusiveUnfoldedSequences = [self.secondaryPostExclusiveUnfoldedSequences copy];
     copy.isSelected = self.isSelected;
     copy.useBuiltinGyro = self.useBuiltinGyro;
     copy.swapYawAndRoll = self.swapYawAndRoll;
@@ -240,6 +284,7 @@
     copy.touchPointerVelocityFactor = self.touchPointerVelocityFactor;
     copy.normalizedStreamViewOffset = self.normalizedStreamViewOffset;
     copy.streamViewScale = self.streamViewScale;
+    copy.dualSenseTransient = self.dualSenseTransient;
     copy.gamepadOverlayEnabled = self.gamepadOverlayEnabled;
     copy.pressureCurvePoints = [[NSMutableArray alloc] initWithArray:self.pressureCurvePoints copyItems:YES];
     // copy.initialTouchPressureCurvePoints = [[NSMutableArray alloc] initWithArray:self.initialTouchPressureCurvePoints copyItems:YES];
@@ -253,6 +298,7 @@
     copy.squeezeShorcutEnabled = self.squeezeShorcutEnabled;
     copy.squeezeStartShortcut = [self.squeezeStartShortcut mutableCopy]; // NSString → NSMutableString
     copy.squeezeEndShortcut = [self.squeezeEndShortcut mutableCopy]; // NSString → NSMutableString
+    copy.reverseBarrelRoll = self.reverseBarrelRoll;
     copy.pencilPausesNativeTouch = self.pencilPausesNativeTouch;
     copy.disablePencilSlideGestures = self.disablePencilSlideGestures;
     copy.pencilAndHoverMode = self.pencilAndHoverMode;

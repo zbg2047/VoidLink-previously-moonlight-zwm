@@ -28,6 +28,7 @@ final class GamepadNavigationIllustrationHud: UIView {
     private var themeObserver: NSObjectProtocol?
     private var windowConstraints: [NSLayoutConstraint] = []
     private var trailingConstraint: NSLayoutConstraint?
+    private var bottomConstraint: NSLayoutConstraint?
     private static let keyBorderViewTag = 4101
     private static let keyContentViewTag = 4102
     private static var currentHud: GamepadNavigationIllustrationHud?
@@ -35,10 +36,42 @@ final class GamepadNavigationIllustrationHud: UIView {
     private static var actionStateMinimumEndTimes: [ControllerElement: CFTimeInterval] = [:]
     private static var pendingActionStateWorkItems: [ControllerElement: DispatchWorkItem] = [:]
     private static var pendingClearHudWorkItem: DispatchWorkItem?
+    private static var presentationSuspendedForTvOSSystemTextInput = false
     private static let minimumActionStateDuration: CFTimeInterval = 0.09
-    private static let hudScale: CGFloat = PublicUtils.isIPhone ? 0.74 : 1
-    private static let hudWidth: CGFloat = 235
-    private static let edgeMargin: CGFloat = PublicUtils.isIPhone ? 5 : 24
+    private static let hudScale: CGFloat = PublicUtils.isIPhone ? 0.74 : (PublicUtils.isTVOS ? 1.3 : 1)
+    private static let hudWidth: CGFloat = {
+        return 235 * hudScale}()
+    private static var bottomRightInset: CGPoint {
+        guard let hud = currentHud else {return .zero}
+
+        #if compiler(>=6.4) && !os(tvOS)
+        if #available(iOS 27.1, *) {
+            if PublicUtils.isFoldableIPhone,let window = hud.window {
+                let isStreaming = (ControllerNavigator.radialMenuDelegate as? MainFrameViewController)?.isStreaming() == true
+                if isStreaming {
+                    // return CGPoint(x: 20, y: 20)
+                }
+                if PublicUtils.hingeStatus != .closed {
+                    return CGPoint(x: 45, y: 10)
+                }
+                else {
+                    switch window.traitCollection.verticalBarEdge {
+                    case .leading:
+                        return CGPoint(x: 30, y: 0)
+                    case .trailing:
+                        return CGPoint(x: 0, y: 5)
+                    default:
+                        return CGPoint(x: 5, y: 5)
+                    }
+                }
+            }
+        }
+        #endif
+        if PublicUtils.isIPhone {
+            return CGPoint(x: 5, y: 5)
+        }
+        return CGPoint(x: 24, y: 24)
+    }
     private var hints: [Hint] = []
 
     override init(frame: CGRect) {
@@ -72,7 +105,9 @@ final class GamepadNavigationIllustrationHud: UIView {
 
     @discardableResult
     static func showInKeyWindow() -> GamepadNavigationIllustrationHud? {
-        guard let window = keyWindow(), ControllerUtil.primaryGCController != nil else {
+        guard !presentationSuspendedForTvOSSystemTextInput,
+              let window = keyWindow(),
+              ControllerUtil.primaryGCController != nil else {
             return nil
         }
         
@@ -98,6 +133,7 @@ final class GamepadNavigationIllustrationHud: UIView {
 
 
     @objc static func updateNavigationElements(_ elements: [ControllerNavigationElement], forceDisplay: Bool = false) {
+        guard !presentationSuspendedForTvOSSystemTextInput else { return }
         if !forceDisplay {
             guard ControllerNavigator.enabled, ControllerUtil.primaryGCController != nil else {return}
             guard !ControllerNavigator.stickReleasedInRadialMenu else {return}
@@ -109,12 +145,15 @@ final class GamepadNavigationIllustrationHud: UIView {
     }
     
     @objc static func updateHud(forceDisplay: Bool = false) {
-        let elements = ControllerNavigator.uiNavigationDelegate?.getNavigationElements() ?? []
-        /*
-        for element in elements {
-            print("element \(element.action)")
-        } */
-        updateNavigationElements(elements, forceDisplay: forceDisplay)
+        PublicUtils.runOnMain {
+#if !os(tvOS)
+            if let streamFrameVC = StreamFrameViewController.sharedInstance() {
+                streamFrameVC.setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+            }
+#endif
+            let elements = ControllerNavigator.uiNavigationDelegate?.getNavigationElements() ?? []
+            updateNavigationElements(elements, forceDisplay: forceDisplay)
+        }
     }
 
     static func updateActionState(for control: ControllerElement, isInAction: Bool) {
@@ -151,9 +190,24 @@ final class GamepadNavigationIllustrationHud: UIView {
             requestHudDetachKeepingMinimumActionDuration()
         }
     }
+
+    @objc static func setTvOSSystemTextInputActive(_ active: Bool) {
+#if os(tvOS)
+        PublicUtils.runOnMain {
+            presentationSuspendedForTvOSSystemTextInput = active
+            if active {
+                finishHudDetach()
+            } else {
+                updateHud()
+            }
+        }
+#endif
+    }
     
     func updateTheme() {
-        let isDark = ThemeManager.userInterfaceStyle() == .dark
+        let isStreaming = (ControllerNavigator.radialMenuDelegate as? MainFrameViewController)?.isStreaming() == true
+        let isDark = !isStreaming && ThemeManager.userInterfaceStyle() == .dark
+        let textColor = isStreaming ? UIColor.black : ThemeManager.textColor
 
         backgroundColor = isDark
             ? UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 0.62)
@@ -189,7 +243,7 @@ final class GamepadNavigationIllustrationHud: UIView {
                     imageView.tintColor = isInAction ? ThemeManager.appPrimaryColor.withAlphaComponent(isDark ? 1 : 1) : ThemeManager.appPrimaryColor.withAlphaComponent(isDark ? 0.83 : 0.83)
                 }
             }
-            updateTitleColors(in: titleView, color: ThemeManager.textColor.withAlphaComponent(isDark ? 0.69 : 0.6))
+            updateTitleColors(in: titleView, color: textColor.withAlphaComponent(isDark ? 0.69 : 0.6))
         }
     }
 
@@ -198,22 +252,22 @@ final class GamepadNavigationIllustrationHud: UIView {
         isUserInteractionEnabled = false
         containerView.translatesAutoresizingMaskIntoConstraints = false
         containerView.isUserInteractionEnabled = false
-        transform = CGAffineTransform(scaleX: Self.hudScale, y: Self.hudScale)
-        layer.cornerRadius = 18
+        // transform = CGAffineTransform(scaleX: Self.hudScale, y: Self.hudScale)
+        layer.cornerRadius = 18 * GamepadNavigationIllustrationHud.hudScale
         layer.cornerCurve = .continuous
-        layer.borderWidth = 1
+        layer.borderWidth = 1 * GamepadNavigationIllustrationHud.hudScale
 
         contentStackView.axis = .vertical
         contentStackView.alignment = .leading
-        contentStackView.spacing = 6
+        contentStackView.spacing = 6 * GamepadNavigationIllustrationHud.hudScale
         contentStackView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentStackView)
 
         NSLayoutConstraint.activate([
-            contentStackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            contentStackView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            contentStackView.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            contentStackView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)
+            contentStackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12 * GamepadNavigationIllustrationHud.hudScale),
+            contentStackView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12 * GamepadNavigationIllustrationHud.hudScale),
+            contentStackView.topAnchor.constraint(equalTo: topAnchor, constant: 10 * GamepadNavigationIllustrationHud.hudScale),
+            contentStackView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10 * GamepadNavigationIllustrationHud.hudScale)
         ])
 
         reloadHintRows()
@@ -296,12 +350,14 @@ final class GamepadNavigationIllustrationHud: UIView {
             containerView.addSubview(self)
 
             let trailingConstraint = containerView.trailingAnchor.constraint(equalTo: window.safeAreaLayoutGuide.trailingAnchor)
+            let bottomConstraint = containerView.bottomAnchor.constraint(equalTo: window.safeAreaLayoutGuide.bottomAnchor)
             self.trailingConstraint = trailingConstraint
+            self.bottomConstraint = bottomConstraint
             windowConstraints = [
-                containerView.widthAnchor.constraint(equalToConstant: Self.hudWidth * Self.hudScale),
-                containerView.heightAnchor.constraint(equalTo: heightAnchor, multiplier: Self.hudScale),
+                containerView.widthAnchor.constraint(equalToConstant: Self.hudWidth * 1),
+                containerView.heightAnchor.constraint(equalTo: heightAnchor, multiplier: 1),
                 trailingConstraint,
-                containerView.bottomAnchor.constraint(equalTo: window.safeAreaLayoutGuide.bottomAnchor, constant: -Self.edgeMargin),
+                bottomConstraint,
 
                 widthAnchor.constraint(equalToConstant: Self.hudWidth),
                 centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
@@ -318,13 +374,15 @@ final class GamepadNavigationIllustrationHud: UIView {
         NSLayoutConstraint.deactivate(windowConstraints)
         windowConstraints.removeAll()
         trailingConstraint = nil
+        bottomConstraint = nil
         removeFromSuperview()
         containerView.removeFromSuperview()
     }
 
     private func updateTrailingOffset(for window: UIWindow) {
-        let horizontalMargin = Self.edgeMargin + (PublicUtils.isIPhone ? 0 : window.safeAreaInsets.bottom)
+        let horizontalMargin = Self.bottomRightInset.x + (PublicUtils.isIPhone ? 0 : window.safeAreaInsets.bottom)
         trailingConstraint?.constant = -horizontalMargin
+        bottomConstraint?.constant = -Self.bottomRightInset.y
     }
 
     private func makeRow(for hint: Hint) -> UIStackView {
@@ -334,7 +392,7 @@ final class GamepadNavigationIllustrationHud: UIView {
         let rowStackView = UIStackView(arrangedSubviews: [keyView, titleView])
         rowStackView.axis = .horizontal
         rowStackView.alignment = .center
-        rowStackView.spacing = 8
+        rowStackView.spacing = 8 * GamepadNavigationIllustrationHud.hudScale
         return rowStackView
     }
 
@@ -343,7 +401,7 @@ final class GamepadNavigationIllustrationHud: UIView {
             let stackView = UIStackView(arrangedSubviews: titles.map { makeTitleLabel(text: $0, isMergedTitle: true) })
             stackView.axis = .vertical
             stackView.alignment = .leading
-            stackView.spacing = 1
+            stackView.spacing = 1 * GamepadNavigationIllustrationHud.hudScale
             stackView.setContentCompressionResistancePriority(.required, for: .horizontal)
             return stackView
         }
@@ -354,7 +412,7 @@ final class GamepadNavigationIllustrationHud: UIView {
     private func makeTitleLabel(text: String, isMergedTitle: Bool) -> UILabel {
         let titleLabel = UILabel()
         titleLabel.text = text
-        titleLabel.font = UIFont.roundedSystemFont(ofSize: isMergedTitle ? 12.5 : 14, weight: .medium)
+        titleLabel.font = UIFont.roundedSystemFont(ofSize: (isMergedTitle ? 12.5 : 14) * GamepadNavigationIllustrationHud.hudScale, weight: .medium)
         titleLabel.adjustsFontSizeToFitWidth = true
         titleLabel.minimumScaleFactor = isMergedTitle ? 0.55 : 0.2
         titleLabel.numberOfLines = 1
@@ -377,8 +435,8 @@ final class GamepadNavigationIllustrationHud: UIView {
         keyContainerView.backgroundColor = .clear
 
         NSLayoutConstraint.activate([
-            keyContainerView.widthAnchor.constraint(equalToConstant: 50),
-            keyContainerView.heightAnchor.constraint(equalToConstant: PublicUtils.isIPhone ? 38 : 42)
+            keyContainerView.widthAnchor.constraint(equalToConstant: 50 * GamepadNavigationIllustrationHud.hudScale),
+            keyContainerView.heightAnchor.constraint(equalToConstant: (PublicUtils.isIPhone ? 38 : 42) * GamepadNavigationIllustrationHud.hudScale)
         ])
 
         let borderView = UIView()
@@ -386,16 +444,16 @@ final class GamepadNavigationIllustrationHud: UIView {
         borderView.translatesAutoresizingMaskIntoConstraints = false
         borderView.isUserInteractionEnabled = false
         borderView.backgroundColor = .clear
-        borderView.layer.cornerRadius = 13
+        borderView.layer.cornerRadius = 13 * GamepadNavigationIllustrationHud.hudScale
         borderView.layer.cornerCurve = .continuous
-        borderView.layer.borderWidth = 1
+        borderView.layer.borderWidth = 1 * GamepadNavigationIllustrationHud.hudScale
         borderView.layer.masksToBounds = true
         keyContainerView.addSubview(borderView)
 
         let keyView = UIView()
         keyView.tag = Self.keyContentViewTag
         keyView.translatesAutoresizingMaskIntoConstraints = false
-        keyView.layer.cornerRadius = 12
+        keyView.layer.cornerRadius = 12 * GamepadNavigationIllustrationHud.hudScale
         keyView.layer.cornerCurve = .continuous
         keyView.layer.masksToBounds = true
         keyContainerView.addSubview(keyView)
@@ -415,11 +473,11 @@ final class GamepadNavigationIllustrationHud: UIView {
         switch content {
         case .text(let text):
             let keyLabel = InsetLabel()
-            keyLabel.contentInsets = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
+            keyLabel.contentInsets = UIEdgeInsets(top: 0, left: 6*GamepadNavigationIllustrationHud.hudScale, bottom: 0, right: 6*GamepadNavigationIllustrationHud.hudScale)
             keyLabel.translatesAutoresizingMaskIntoConstraints = false
             keyLabel.text = text
             keyLabel.textAlignment = .center
-            keyLabel.font = UIFont.roundedSystemFont(ofSize: 12, weight: PublicUtils.isIPhone ? .semibold : .medium)
+            keyLabel.font = UIFont.roundedSystemFont(ofSize: 12 * GamepadNavigationIllustrationHud.hudScale, weight: PublicUtils.isIPhone ? .semibold : .medium)
             keyLabel.adjustsFontSizeToFitWidth = true
             keyLabel.minimumScaleFactor = 0.2
             keyLabel.numberOfLines = 1
@@ -435,7 +493,7 @@ final class GamepadNavigationIllustrationHud: UIView {
             let imageView = UIImageView(image: UIImage(systemName: symbolName))
             imageView.translatesAutoresizingMaskIntoConstraints = false
             imageView.contentMode = .scaleAspectFit
-            imageView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+            imageView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 18 * GamepadNavigationIllustrationHud.hudScale, weight: .medium)
             keyView.addSubview(imageView)
             NSLayoutConstraint.activate([
                 imageView.centerXAnchor.constraint(equalTo: keyView.centerXAnchor),
@@ -446,6 +504,23 @@ final class GamepadNavigationIllustrationHud: UIView {
         }
 
         return keyContainerView
+    }
+
+    @objc(refreshForWindowTransition:)
+    static func refreshForWindowTransition(_ window: UIWindow?) {
+        guard let hud = currentHud, let window,
+              hud.containerView.superview === window else { return }
+        hud.renderForCurrentLayout()
+    }
+
+    private func renderForCurrentLayout() {
+        // Refresh an existing presentation without creating or reattaching a HUD.
+        guard let window = containerView.superview as? UIWindow else { return }
+        reloadHintRows()
+        updateTheme()
+        updateTrailingOffset(for: window)
+        window.setNeedsLayout()
+        window.layoutIfNeeded()
     }
 
     private func observeThemeChanges() {
@@ -514,7 +589,7 @@ final class GamepadNavigationIllustrationHud: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + remainingDuration, execute: workItem)
     }
 
-    private static func finishHudDetach() {
+    static func finishHudDetach() {
         pendingClearHudWorkItem?.cancel()
         pendingClearHudWorkItem = nil
         pendingActionStateWorkItems.values.forEach { $0.cancel() }
